@@ -17,6 +17,12 @@ from .config import MemoryConfig, normalize_workspace_path
 
 _ZVEC_INITIALIZED = False
 _ZVEC_SCHEMA_VERSION = 3
+# zvec stores every flush as new segment files, about two a write, and merges them
+# only in optimize(). Opening the collection costs about 0.8 ms a write's worth: an
+# index after 1,100 hook writes took 0.9 s to open for a 2 ms query. Writers merge
+# once this many segment files have piled up since the last merge (about 32 writes,
+# keeping the open near 30 ms), and the merge takes about a second at 48k vectors.
+_COMPACT_AFTER_SEGMENT_FILES = 64
 _QWEN3_INSTRUCT = (
     "Instruct: Given a software engineering workspace search query, retrieve relevant "
     "past chat summaries, architectural decisions, bug fixes, and code context.\nQuery: "
@@ -47,6 +53,15 @@ def _path_tree_key(value: str) -> str:
 
 def _sql_quote(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _exact_query(zvec: Any, vector: list[float]) -> Any:
+    """Scan every vector, as unmerged segments always were.
+
+    optimize() also builds the HNSW graph, which would make merged results
+    approximate. A filtered scan of 48k vectors takes about 0.2 ms.
+    """
+    return zvec.Query(field_name="embedding", vector=vector, param=zvec.HnswQueryParam(is_linear=True))
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -376,8 +391,39 @@ class ZvecVectorStore:
             return {}
 
     def _write_manifest(self, payload: dict[str, Any]) -> None:
+        # Replace the file whole: a torn manifest would read as a model change and
+        # make the next sync re-embed every record.
         self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        self.manifest_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp_path = self.manifest_path.with_name(self.manifest_path.name + ".tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_path, self.manifest_path)
+
+    def _segment_files(self) -> int:
+        """Count the files in zvec's numbered segment directories."""
+        count = 0
+        try:
+            with os.scandir(self.index_dir) as entries:
+                for entry in entries:
+                    if entry.name.isdigit() and entry.is_dir(follow_symlinks=False):
+                        with os.scandir(entry.path) as files:
+                            count += sum(1 for f in files if f.is_file(follow_symlinks=False))
+        except OSError:
+            return 0
+        return count
+
+    def _compaction_due(self) -> bool:
+        # A merge can leave files behind until the next one, so count from the
+        # number the last merge left rather than from zero.
+        files = self._segment_files()
+        merged = int(self._read_manifest().get("compacted_segment_files", 0) or 0)
+        return files - (merged if merged <= files else 0) > _COMPACT_AFTER_SEGMENT_FILES
+
+    def _record_compaction(self) -> None:
+        """Call under the write lock once the merged collection is closed."""
+        manifest = self._read_manifest()
+        if manifest:
+            manifest["compacted_segment_files"] = self._segment_files()
+            self._write_manifest(manifest)
 
     def upsert_items(self, items: list[dict[str, Any]], *, require_existing: bool = False) -> int:
         """Embed and upsert memory/session/turn items into zvec under a write lock."""
@@ -414,15 +460,56 @@ class ZvecVectorStore:
             ):
                 raise RuntimeError("Index or embedding dimensions changed during repair")
             col = self._ensure_collection(zvec, dim, read_only=False)
-            try:
-                for start in range(0, len(docs), 64):
-                    batch = docs[start : start + 64]
+            merged = False
+            failed = "Vector write failed. The batch remains pending."
+
+            def write(pending: list[Any]) -> None:
+                nonlocal merged
+                for start in range(0, len(pending), 64):
+                    batch = pending[start : start + 64]
+                    statuses = col.upsert(batch)
+                    if len(statuses) == len(batch) and all(status.ok() for status in statuses):
+                        continue
+                    # An optimize() killed early leaves the index readable but refusing
+                    # every insert until another optimize() completes.
+                    if merged:
+                        raise RuntimeError(failed)
+                    try:
+                        col.optimize()
+                    except Exception as exc:
+                        raise RuntimeError(failed) from exc
+                    merged = True
                     statuses = col.upsert(batch)
                     if len(statuses) != len(batch) or any(not status.ok() for status in statuses):
-                        raise RuntimeError("Vector write failed. The batch remains pending.")
+                        raise RuntimeError(failed)
                 col.flush()
+
+            def missing(pending: list[Any]) -> list[Any]:
+                found: set[str] = set()
+                ids = list(dict.fromkeys(str(doc.id) for doc in pending))
+                for start in range(0, len(ids), 256):
+                    found.update(col.fetch(ids[start : start + 256], include_vector=False, output_fields=["doc_kind"]))
+                return [doc for doc in pending if str(doc.id) not in found]
+
+            try:
+                write(docs)
+                if not merged and self._compaction_due():
+                    try:
+                        col.optimize()
+                        merged = True
+                    except Exception:
+                        pass  # The write is flushed; the next writer merges.
+                # Right after such a repair, zvec can acknowledge an insert and drop it.
+                # Callers mark records synced on return, so confirm every one landed.
+                lost = missing(docs)
+                if lost:
+                    write(lost)
+                    if missing(lost):
+                        raise RuntimeError(failed)
             finally:
                 col.close()
+            if merged:
+                self._record_compaction()
         return len(docs)
 
     def delete_ids(self, doc_ids: list[str]) -> None:
@@ -508,13 +595,16 @@ class ZvecVectorStore:
             clauses.append(f"({' OR '.join(ws_parts)})")
 
         filter_expr = " AND ".join(clauses) if clauses else None
+        # Each search opens and closes the collection. An open read-only handle holds
+        # the collection lock, and while any is open every writer fails, the Stop
+        # hook's worker included. Writers merge segments instead, to keep opening cheap.
         with self._read_lock():
             col = self._ensure_collection(zvec, dim, read_only=True)
             if col is None:
                 return []
             try:
                 def query(k: int, expr: Optional[str]) -> list[Any]:
-                    return col.query(zvec.Query(field_name="embedding", vector=qvec), topk=k, filter=expr)
+                    return col.query(_exact_query(zvec, qvec), topk=k, filter=expr)
 
                 hits = query(topk, filter_expr)
                 ranked_ids = {str(hit.id) for hit in hits}
@@ -589,4 +679,5 @@ class ZvecVectorStore:
             "index_dir": str(self.index_dir),
             "indexed_model": manifest.get("model", ""),
             "indexed_dim": manifest.get("dim", 0),
+            "segment_files": self._segment_files(),
         }
