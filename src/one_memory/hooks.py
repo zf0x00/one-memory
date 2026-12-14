@@ -401,6 +401,47 @@ def _query_warm_recall_socket(
         return None
 
 
+# The prompt hook's relevance gate, calibrated on labelled real prompts (2026-12).
+# Every in-project keyword hit scores at least ~6.9 (the workspace boost plus the
+# confidence), so `score` only says that some prompt word matched. Real prompts are
+# long and almost never match every word of a memory, and a memory seldom beats the
+# conversation turns into the mixed vector results. So a partial keyword match needs
+# one more sign: its own similarity to the prompt, its rank score, or a strong BM25.
+# Memories found by meaning alone (no keyword hit, outside the mixed results) are never
+# admitted: on the labelled set no similarity threshold made them more right than wrong.
+_HOOK_MEMORY_VECTOR_SIM = 0.56
+_HOOK_MEMORY_RRF = 0.025
+_HOOK_KEYWORD_SCORE = 3.0
+_HOOK_KEYWORD_SIM = 0.62
+_HOOK_KEYWORD_RANK = 0.50
+_HOOK_KEYWORD_BM25 = 6.0
+
+
+def _hook_admits(item: dict[str, Any], *, vector_search_used: bool, turn: bool = False) -> bool:
+    """Decide whether the prompt hook may inject a recalled memory or conversation turn."""
+    if turn:
+        if item.get("score", 0) >= 3.2 and (not vector_search_used or item.get("all_terms_matched")):
+            return True
+        return item.get("vector_similarity", 0) >= 0.58 or item.get("rrf_score", 0) >= 0.028
+    if (item.get("vector_similarity", 0) >= _HOOK_MEMORY_VECTOR_SIM
+            or item.get("rrf_score", 0) >= _HOOK_MEMORY_RRF):
+        return True
+    if item.get("score", 0) < _HOOK_KEYWORD_SCORE:
+        return False
+    if item.get("all_terms_matched"):
+        return True
+    # Notes extracted automatically from transcripts are short and lose their context;
+    # on a partial keyword match they were mostly noise, so they need the checks above.
+    if item.get("source_type") == "auto_stop":
+        return False
+    similarity = max(item.get("vector_similarity", 0) or 0, item.get("scored_similarity", 0) or 0)
+    return (
+        similarity >= _HOOK_KEYWORD_SIM
+        or item.get("rank_score", 0) >= _HOOK_KEYWORD_RANK
+        or item.get("bm25", 0) >= _HOOK_KEYWORD_BM25
+    )
+
+
 def handle_pre_invocation(
     payload: dict[str, Any],
     config: MemoryConfig,
@@ -441,16 +482,8 @@ def handle_pre_invocation(
             limit=5,
             use_vectors=False,
         )
-        # A single lexical rank contributes at most 1/61, below the hybrid
-        # threshold. Preserve strong keyword matches even if embeddings fail.
         def relevant(item: dict[str, Any], *, turn: bool = False) -> bool:
-            if item.get("score", 0) >= (3.2 if turn else 3.0):
-                if not hits.get("vector_search_used") or item.get("all_terms_matched"):
-                    return True
-            return (
-                item.get("vector_similarity", 0) >= (0.58 if turn else 0.56)
-                or item.get("rrf_score", 0) >= (0.028 if turn else 0.025)
-            )
+            return _hook_admits(item, vector_search_used=bool(hits.get("vector_search_used")), turn=turn)
 
         lines = [
             '<ONE_MEMORY type="recall">',

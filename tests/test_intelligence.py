@@ -255,7 +255,7 @@ def test_socket_failover_and_rebind(cfg):
 
 def test_hook_mixes_passages_and_facts(cfg, tmp_path, monkeypatch):
     facts = [{"id": f"mem_{i}", "category": "convention", "scope": "workspace", "source_type": "explicit",
-              "content": str(i) + "x" * 100, "score": 4} for i in range(5)]
+              "content": str(i) + "x" * 100, "score": 4, "all_terms_matched": True} for i in range(5)]
     turn = {"conversation_id": "prev", "step_index": 0, "role": "user", "snippet": "specific context", "score": 5}
     monkeypatch.setattr("one_memory.hooks._query_warm_recall_socket", lambda *a, **kw: {"memories": facts, "turns": [turn]})
     result = handle_pre_invocation({"cwd": str(tmp_path), "session_id": "new", "prompt": "specific context"},
@@ -350,6 +350,32 @@ def test_hook_recall_keeps_its_slots_for_memories_its_gate_admits(cfg, tmp_path,
     text = handle_pre_invocation({"cwd": ws, "session_id": "s", "prompt": query}, cfg,
                                  harness="codex")["hookSpecificOutput"]["additionalContext"]
     assert exact in text and wordy in text
+
+
+def test_hook_admits_partial_keyword_matches_only_with_more_evidence(cfg, tmp_path, monkeypatch):
+    ws, query = str(tmp_path), "how does the nightly backup job rotate archives"
+    with MemoryStore(cfg.db_path) as db:
+        save = lambda text, **kw: db.save_memory(text, workspace_path=ws, **kw)["id"]
+        close = save("Backup archives older than 14 days are pruned by the rotate script")
+        loose = save("The job board page shows open roles")
+        noted = save("Nightly backup rotation keeps 14 archives", source_type="auto_stop")
+        meaning = save("Snapshots are copied to cold storage every evening")
+    # Turns fill the mixed results, as on real data, so memories carry their own similarity.
+    turns = {f"turn:elsewhere:{i}:0": .95 for i in range(30)}
+    fake = FakeVectors({**turns, close: .70, loose: .40, noted: .72, meaning: .90}, kinds=dict.fromkeys(turns, "turn"))
+    server = MemoryMCPServer(cfg)
+    server._vector_store = fake
+    hits = server.recall_for_hook({"query": query, "workspace_path": ws})
+    by_id = {m["id"]: m for m in hits["memories"]}
+    assert {close, loose, noted} <= set(by_id) and meaning not in by_id
+    assert not any(by_id[i]["all_terms_matched"] or "vector_similarity" in by_id[i] for i in (close, loose, noted))
+    monkeypatch.setattr("one_memory.hooks._query_warm_recall_socket", lambda *a, **kw: hits)
+    text = handle_pre_invocation({"cwd": ws, "session_id": "s", "prompt": query}, cfg,
+                                 harness="codex")["hookSpecificOutput"]["additionalContext"]
+    # A partial match close in meaning is injected. One sharing a word, an automatic note
+    # without a full match, and a memory found by meaning alone are not.
+    assert close in text
+    assert loose not in text and noted not in text and meaning not in text
 
 
 def test_vector_store_ranks_memories_apart_from_turns(cfg, tmp_path):
