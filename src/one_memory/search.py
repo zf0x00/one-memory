@@ -29,8 +29,15 @@ def hybrid_search(
     limit: int = 8,
     use_vectors: bool = True,
     vector_store: Optional[ZvecVectorStore] = None,
+    memory_pass: bool = True,
 ) -> dict[str, Any]:
-    """Run FTS5 keyword search and zvec semantic vector search fused via RRF."""
+    """Run FTS5 keyword search and zvec semantic vector search fused via RRF.
+
+    memory_pass also ranks memories by meaning on their own, so conversation turns
+    cannot crowd them out. A caller whose relevance gate reads vector_similarity and
+    rrf_score, as the prompt hook does, turns it off: such a gate never admits those
+    hits, and they would take the slots of memories it can admit.
+    """
     norm_ws = normalize_workspace_path(workspace_path)
     repo_root = find_git_root(norm_ws) if norm_ws else ""
 
@@ -65,6 +72,7 @@ def hybrid_search(
                         scope=scope,
                         category=category,
                         topk=max(limit * 2, 12),
+                        memory_topk=max(limit * 2, 12) if memory_pass else 0,
                         score_ids=[item["id"] for item in fts_res["memories"]],
                     )
                     vector_used = True
@@ -93,38 +101,53 @@ def hybrid_search(
             turn_map[tid] = item
             turn_scores[tid] = turn_scores.get(tid, 0.0) + (1.0 / (_RRF_K + rank))
 
+        def eligible_memory(mid: str) -> Optional[dict[str, Any]]:
+            row = store.conn.execute(
+                "SELECT * FROM memories WHERE id = ? AND status = 'active'", (mid,)
+            ).fetchone()
+            if not row or (category and row["category"] != category):
+                return None
+            if row["scope"] == "workspace" and not in_workspace(row):
+                return None
+            if row["scope"] == "global" and scope == "workspace":
+                return None
+            return store._memory_row_to_dict(row)
+
         vec_mem_rank = 0
         vec_sess_rank = 0
         vec_turn_rank = 0
-        # Keyword hits outside the top vector results come back scored_only, with their
-        # exact similarity. It is kept apart from vector_similarity, which the prompt
-        # hook's relevance gate reads, so it affects ordering only. A keyword hit still
-        # missing has no vector yet; it is no more similar than the lowest ranked result.
-        vec_floor = min((float(hit["similarity"]) for hit in vec_hits if not hit.get("scored_only")), default=0.0)
+        # Conversation turns can fill every mixed vector result, so memories are also
+        # ranked on their own (memory_pass), and keyword hits found in neither list are
+        # scored on request (scored_only). Both carry their exact similarity as
+        # scored_similarity. It orders memories but stays apart from vector_similarity
+        # and rrf_score, which the prompt hook's relevance gate reads: that gate was
+        # tuned on memories that beat the turns, and most of a project's nearest
+        # memories clear its similarity threshold whatever the request. A keyword hit
+        # still missing has no vector yet; it is no more similar than the lowest mixed
+        # result.
+        vec_floor = min((float(hit["similarity"]) for hit in vec_hits
+                         if not hit.get("scored_only") and not hit.get("memory_pass")), default=0.0)
         for hit in vec_hits:
             kind = hit["doc_kind"]
             sim = float(hit["similarity"])
-            if hit.get("scored_only"):
-                if kind == "memory" and hit["id"] in mem_map:
-                    mem_map[hit["id"]]["scored_similarity"] = sim
+            if hit.get("scored_only") or hit.get("memory_pass"):
+                mid = hit["id"]
+                if kind == "memory" and mid not in mem_map and hit.get("memory_pass") and sim >= 0.2:
+                    found = eligible_memory(mid)
+                    if found:
+                        mem_map[mid] = found
+                if kind == "memory" and mid in mem_map:
+                    mem_map[mid]["scored_similarity"] = sim
                 continue
             if sim < 0.2:
                 continue
             if kind == "memory":
                 mid = hit["id"]
                 if mid not in mem_map:
-                    row = store.conn.execute(
-                        "SELECT * FROM memories WHERE id = ? AND status = 'active'", (mid,)
-                    ).fetchone()
-                    if not row:
+                    found = eligible_memory(mid)
+                    if not found:
                         continue
-                    if category and row["category"] != category:
-                        continue
-                    if row["scope"] == "workspace" and not in_workspace(row):
-                        continue
-                    if row["scope"] == "global" and scope == "workspace":
-                        continue
-                    mem_map[mid] = store._memory_row_to_dict(row)
+                    mem_map[mid] = found
                 vec_mem_rank += 1
                 # Fused ranks feed only rrf_score, which recall hooks use as a relevance gate.
                 mem_scores[mid] = mem_scores.get(mid, 0.0) + (1.0 / (_RRF_K + vec_mem_rank)) + (sim * 0.01)
