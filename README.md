@@ -30,9 +30,30 @@ Out of the box, opening a new chat — or switching between **Antigravity**, **C
 - **Faster vector search.** Writers merge the `zvec` index's segment files about every 32 writes. On a long-used index, a search through the warm server takes tens of milliseconds instead of about 0.95 s, so the prompt hook gets hybrid results before its 0.35 s wait runs out.
 - **Calibrated prompt hook.** A memory that matches only some of the prompt's words is injected only with one more sign: similarity to the prompt of at least 0.62, a rank score of at least 0.50 or a BM25 of at least 6. Notes extracted automatically from chats need every word to match, or vector evidence.
 
-Restart open sessions after upgrading so the warm server runs 0.7.0. Until then `memory_health` reports a version mismatch.
+### Results: 0.6.0 → 0.7.0
 
-See the [0.7.0 benchmark](benchmarks/V0.7.md).
+| Test | 0.6.0 | 0.7.0 |
+|---|---:|---:|
+| Ranking tests with the right memory first (`intelligence.py`, 120 checks) | 84 | **120** |
+| Warm-server search on 16 real prompts, median | ~950 ms | **38–60 ms** |
+| Real prompts answered within the prompt hook's 0.35 s wait | 0 / 16 | **16 / 16** |
+| Prompt hook: share of injected memories that were useful | 21% | **51%** |
+| Prompt hook: share of useful memories that were injected | 39% | **58%** |
+| Hybrid suite, right memory first (12 queries) | 11 / 12 | 11 / 12 |
+| Memories returned from another project | 0 | 0 |
+| `recall_reliability.py` checks | all pass | all pass |
+
+For example, a search for `atlas release channel` now returns the fact `atlas release channel = Z13` first. 0.6.0 ranked a long decision about documenting release-channel changes above it.
+
+Where the numbers come from:
+- **Synthetic suites:** both versions ran the 0.7.0 benchmark scripts on the same Mac.
+- **0.7.0 search times:** six passes over the live database.
+- **~950 ms:** measured on a copy of that database taken before its index was merged.
+- **Hook percentages:** from 45 held-out real prompts labelled by one Claude subagent. Treat them as indicative.
+
+The [0.7.0 benchmark](benchmarks/V0.7.md) has the method and per-case tables.
+
+Restart open sessions after upgrading so the warm server runs 0.7.0. Until then `memory_health` reports a version mismatch.
 
 ## Intelligent memory management in v0.6.0
 
@@ -481,7 +502,7 @@ Tip: Paste [`plugin/rules/AGENTS.md`](plugin/rules/AGENTS.md) into the client's 
 
 ## Benchmarks & Measured Results
 
-See the [v0.3.0 comparison](benchmarks/RESULTS.md) for the current production search benchmark and recall stress tests. The following measurements are historical results from the previous implementation.
+For current results, see [Results: 0.6.0 → 0.7.0](#results-060--070) and the [0.7.0 benchmark](benchmarks/V0.7.md). The [v0.3.0 comparison](benchmarks/RESULTS.md) covers the recall stress tests. The following measurements are historical results from an earlier implementation.
 
 Measured on **Apple Silicon (`macOS-26.6.2-arm64`, Python `3.12.13`, `zvec 0.8.1`, `fastembed 0.9.1`, `BAAI/bge-small-en-v1.5`)**:
 
