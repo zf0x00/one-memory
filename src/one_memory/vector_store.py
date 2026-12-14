@@ -455,12 +455,18 @@ class ZvecVectorStore:
         category: str = "",
         topk: int = 12,
         score_ids: Optional[list[str]] = None,
+        memory_topk: int = 0,
     ) -> list[dict[str, Any]]:
         """Query zvec using cosine similarity and exact + subfolder + repo metadata filters.
 
+        memory_topk, without doc_kind, also ranks memories on their own under the same
+        filters, because conversation turns can fill every top result. Memories found
+        only that way follow the ranked hits, marked memory_pass. Both queries share
+        one embedding and one opening of the index, which costs far more than a query.
+
         score_ids names documents, such as keyword hits, whose similarity is wanted even
-        outside the top results. They are returned after the ranked hits, marked
-        scored_only, without applying the filters.
+        outside the top results. They are returned last, marked scored_only, without
+        applying the filters.
         """
         if not query.strip() or not self.available() or not self.index_dir.exists():
             return []
@@ -507,50 +513,43 @@ class ZvecVectorStore:
             if col is None:
                 return []
             try:
-                hits = col.query(
-                    zvec.Query(field_name="embedding", vector=qvec),
-                    topk=topk,
-                    filter=filter_expr,
-                )
+                def query(k: int, expr: Optional[str]) -> list[Any]:
+                    return col.query(zvec.Query(field_name="embedding", vector=qvec), topk=k, filter=expr)
+
+                hits = query(topk, filter_expr)
                 ranked_ids = {str(hit.id) for hit in hits}
+                memory_hits: list[Any] = []
+                if memory_topk > 0 and not doc_kind:
+                    memory_filter = " AND ".join(["doc_kind = 'memory'", *clauses])
+                    memory_hits = [hit for hit in query(memory_topk, memory_filter) if str(hit.id) not in ranked_ids]
+                    ranked_ids.update(str(hit.id) for hit in memory_hits)
                 wanted = [key for key in dict.fromkeys(score_ids or []) if key not in ranked_ids]
                 extra = col.fetch(wanted, include_vector=True) if wanted else {}
             finally:
                 col.close()
 
-        results: list[dict[str, Any]] = []
-        for hit in hits:
-            fields = dict(getattr(hit, "fields", {}) or {})
-            distance = float(getattr(hit, "score", 1.0) or 0.0)
-            similarity = max(0.0, 1.0 - distance)
-            results.append(
-                {
-                    "id": str(hit.id),
-                    "similarity": round(similarity, 4),
-                    "doc_kind": fields.get("doc_kind", ""),
-                    "scope": fields.get("scope", ""),
-                    "workspace_path": fields.get("workspace_path", ""),
-                    "category": fields.get("category", ""),
-                    "source_id": fields.get("source_id", ""),
-                }
-            )
+        def entry(key: Any, similarity: float, source: Any, **marks: bool) -> dict[str, Any]:
+            fields = dict(getattr(source, "fields", {}) or {})
+            return {
+                "id": str(key),
+                "similarity": round(max(0.0, similarity), 4),
+                "doc_kind": fields.get("doc_kind", ""),
+                "scope": fields.get("scope", ""),
+                "workspace_path": fields.get("workspace_path", ""),
+                "category": fields.get("category", ""),
+                "source_id": fields.get("source_id", ""),
+                **marks,
+            }
+
+        def ranked_similarity(hit: Any) -> float:
+            return 1.0 - float(getattr(hit, "score", 1.0) or 0.0)
+
+        results = [entry(hit.id, ranked_similarity(hit), hit) for hit in hits]
+        results += [entry(hit.id, ranked_similarity(hit), hit, memory_pass=True) for hit in memory_hits]
         for key, doc in extra.items():
             vec = doc.vector("embedding")
-            if not vec or len(vec) != dim:
-                continue
-            fields = dict(getattr(doc, "fields", {}) or {})
-            results.append(
-                {
-                    "id": str(key),
-                    "similarity": round(max(0.0, _cosine(qvec, vec)), 4),
-                    "doc_kind": fields.get("doc_kind", ""),
-                    "scope": fields.get("scope", ""),
-                    "workspace_path": fields.get("workspace_path", ""),
-                    "category": fields.get("category", ""),
-                    "source_id": fields.get("source_id", ""),
-                    "scored_only": True,
-                }
-            )
+            if vec and len(vec) == dim:
+                results.append(entry(key, _cosine(qvec, vec), doc, scored_only=True))
         return results
 
     def count_missing(self, groups: dict[str, list[str]]) -> dict[str, int]:

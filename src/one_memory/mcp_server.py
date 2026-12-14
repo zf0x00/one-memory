@@ -515,6 +515,8 @@ class MemoryMCPServer:
                 limit=limit,
                 use_vectors=True,
                 vector_store=self._vector_store,
+                # The hook's relevance gate cannot admit memories found by meaning alone.
+                memory_pass=False,
             )
 
     def _tool_save(self, args: dict[str, Any]) -> dict[str, Any]:

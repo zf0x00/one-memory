@@ -113,7 +113,8 @@ def test_priors_break_ties_but_not_better_matches(cfg, tmp_path, call, decision_
 
 
 class FakeVectors:
-    """Ranks documents by fixed similarity, keeps the top results and scores requested IDs."""
+    """Ranks documents by fixed similarity like ZvecVectorStore.search: the top results of
+    one kind or all kinds, then memories ranked alone, then requested IDs. No path filters."""
 
     def __init__(self, similarities, kinds=None):
         self.similarities, self.kinds = similarities, kinds or {}
@@ -121,13 +122,21 @@ class FakeVectors:
     def available(self):
         return True
 
-    def search(self, query, *, topk=12, score_ids=None, **_):
-        ranked = sorted(self.similarities.items(), key=lambda pair: -pair[1])[:topk]
-        hits = [{"doc_kind": self.kinds.get(key, "memory"), "id": key, "source_id": key, "similarity": sim}
-                for key, sim in ranked]
-        top = {key for key, _ in ranked}
-        return hits + [{"doc_kind": "memory", "id": key, "similarity": self.similarities[key], "scored_only": True}
-                       for key in score_ids or [] if key not in top and key in self.similarities]
+    def search(self, query, *, topk=12, doc_kind="", memory_topk=0, score_ids=None, **_):
+        def top(k, kind):
+            pairs = [(key, sim) for key, sim in self.similarities.items()
+                     if not kind or self.kinds.get(key, "memory") == kind]
+            return sorted(pairs, key=lambda pair: -pair[1])[:k]
+
+        hit = lambda key, **marks: {"doc_kind": self.kinds.get(key, "memory"), "id": key, "source_id": key,
+                                    "similarity": self.similarities[key], **marks}
+        hits = [hit(key) for key, _ in top(topk, doc_kind)]
+        if memory_topk and not doc_kind:
+            ranked = {h["id"] for h in hits}
+            hits += [hit(key, memory_pass=True) for key, _ in top(memory_topk, "memory") if key not in ranked]
+        ranked = {h["id"] for h in hits}
+        return hits + [hit(key, scored_only=True) for key in dict.fromkeys(score_ids or [])
+                       if key not in ranked and key in self.similarities]
 
 
 def vectors(similarities):
@@ -292,6 +301,77 @@ def test_keyword_hit_outside_top_vectors_uses_its_own_similarity(cfg, tmp_path):
     # The prompt hook's relevance gate reads vector_similarity, so it stays unset.
     assert "vector_similarity" not in hit
     assert hit["ranking"]["semantic"] == pytest.approx(.7 * .40)
+
+
+def test_memory_crowded_out_by_turns_is_recalled_by_meaning(cfg, tmp_path):
+    ws, query = str(tmp_path), "atlas release channel"
+    with MemoryStore(cfg.db_path) as db:
+        wording = db.save_memory("Atlas release channel notes live in the old wiki", workspace_path=ws)["id"]
+        meaning = db.save_memory("Builds reach testers through the beta ring first", workspace_path=ws)["id"]
+        foreign = db.save_memory("Beta ring builds ship on Fridays",
+                                 workspace_path=str(tmp_path.parent / f"{tmp_path.name}-other"))["id"]
+    # More conversation chunks outrank every memory than any mixed top-k holds.
+    turns = {f"turn:elsewhere:{i}:0": .95 for i in range(30)}
+    fake = FakeVectors({**turns, meaning: .90, foreign: .92, wording: .40}, kinds={key: "turn" for key in turns})
+    assert {h["doc_kind"] for h in fake.search(query, topk=12)} == {"turn"}
+    result = hybrid_search(cfg, query, workspace_path=ws, scope="workspace", limit=5, vector_store=fake)
+    assert result["vector_search_used"]
+    # Shares no word with the query, so only the memory-only vector pass finds it.
+    # A stale vector from another project does not pass the SQLite workspace check.
+    assert [m["id"] for m in result["memories"]] == [meaning, wording]
+    hit = result["memories"][0]
+    assert hit["scored_similarity"] == .90
+    assert hit["ranking"]["semantic"] == pytest.approx(.7 * .90)
+    # It did not beat the turns, so the prompt hook's relevance gate does not see it.
+    assert "vector_similarity" not in hit and hit["rrf_score"] == 0
+
+
+def test_hook_recall_keeps_its_slots_for_memories_its_gate_admits(cfg, tmp_path, monkeypatch):
+    ws, query = str(tmp_path), "proxy cache port"
+    with MemoryStore(cfg.db_path) as db:
+        save = lambda text: db.save_memory(text, workspace_path=ws)["id"]
+        exact = save("proxy cache port = 8080")
+        wordy = save("proxy cache port notes from the long migration review covering dashboards, owners, "
+                     "schedules, rollback plans and many other details")
+        meanings = [save(f"Edge relay listens on socket 90{n}") for n in range(5)]
+    turns = {f"turn:elsewhere:{i}:0": .95 for i in range(30)}
+    fake = FakeVectors({**turns, exact: .60, wordy: .45, **dict.fromkeys(meanings, .80)},
+                       kinds=dict.fromkeys(turns, "turn"))
+    # Search ranks closer meanings above a weak match of every query word.
+    found = [m["id"] for m in hybrid_search(cfg, query, workspace_path=ws, scope="workspace", limit=5,
+                                            vector_store=fake)["memories"]]
+    assert found[0] == exact and wordy not in found and set(found[1:]) < set(meanings)
+    # The hook's gate admits every full keyword match but nothing found by meaning alone.
+    server = MemoryMCPServer(cfg)
+    server._vector_store = fake
+    hits = server.recall_for_hook({"query": query, "workspace_path": ws})
+    assert [m["id"] for m in hits["memories"]] == [exact, wordy]
+    monkeypatch.setattr("one_memory.hooks._query_warm_recall_socket", lambda *a, **kw: hits)
+    text = handle_pre_invocation({"cwd": ws, "session_id": "s", "prompt": query}, cfg,
+                                 harness="codex")["hookSpecificOutput"]["additionalContext"]
+    assert exact in text and wordy in text
+
+
+def test_vector_store_ranks_memories_apart_from_turns(cfg, tmp_path):
+    from one_memory.vector_store import ZvecVectorStore
+
+    embedder = Mock()
+    vecs = {"turn:chat:0:0": [1.0, 0.0, 0.0, 0.0], "turn:chat:1:0": [0.96, 0.28, 0.0, 0.0],
+            "mem_a": [0.8, 0.6, 0.0, 0.0], "mem_b": [0.6, 0.8, 0.0, 0.0], "mem_c": [0.0, 1.0, 0.0, 0.0]}
+    embedder.embed_documents.side_effect = lambda texts: [vecs[t] for t in texts]
+    embedder.embed_query.return_value = [1.0, 0.0, 0.0, 0.0]
+    store = ZvecVectorStore(replace(cfg, enable_vectors=True), embedder=embedder)
+    store.upsert_items([{"id": key, "text": key, "doc_kind": "turn" if key.startswith("turn:") else "memory",
+                         "scope": "workspace", "workspace_path": str(tmp_path), "repo_root": "",
+                         "category": "fact", "source_id": key} for key in vecs])
+    hits = store.search("q", workspace_path=str(tmp_path), topk=2, memory_topk=2, score_ids=["mem_a", "mem_c"])
+    assert [(h["id"], h["similarity"], h.get("memory_pass"), h.get("scored_only")) for h in hits] == [
+        ("turn:chat:0:0", 1.0, None, None), ("turn:chat:1:0", .96, None, None),
+        ("mem_a", .8, True, None), ("mem_b", .6, True, None), ("mem_c", 0.0, None, True)]
+    assert embedder.embed_query.call_count == 1
+    # A query for one kind has nothing to add.
+    assert [h["id"] for h in store.search("q", workspace_path=str(tmp_path), doc_kind="turn", topk=1,
+                                          memory_topk=2)] == ["turn:chat:0:0"]
 
 
 def test_vector_store_scores_requested_ids_outside_top_results(cfg, tmp_path):
