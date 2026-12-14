@@ -23,9 +23,20 @@ Out of the box, opening a new chat — or switching between **Antigravity**, **C
 
 ---
 
+## Ranking, faster vector search and a calibrated prompt hook in v0.7.0
+
+- **Ranking by match quality.** Memories are ranked by how well they match: the share of query words found, BM25 relative to the best keyword hit, and semantic similarity. Matching filenames count as match evidence. Explicit feedback, source, category, project and freshness then act as tie-breakers, together worth at most 0.05 on a 0–1 relevance scale. They order memories that match about equally well and never outrank a clearly better match.
+- **Matches by meaning alone.** Semantic search also ranks memories apart from conversation history, so a memory that matches only in meaning stays a candidate when past chats fill the top results. Prompt hooks skip that step: they inject a memory found by meaning only if it also beats those chats.
+- **Faster vector search.** Writers merge the `zvec` index's segment files about every 32 writes. On a long-used index, a search through the warm server takes tens of milliseconds instead of about 0.95 s, so the prompt hook gets hybrid results before its 0.35 s wait runs out.
+- **Calibrated prompt hook.** A memory that matches only some of the prompt's words is injected only with one more sign: similarity to the prompt of at least 0.62, a rank score of at least 0.50 or a BM25 of at least 6. Notes extracted automatically from chats need every word to match, or vector evidence.
+
+Restart open sessions after upgrading so the warm server runs 0.7.0. Until then `memory_health` reports a version mismatch.
+
+See the [0.7.0 benchmark](benchmarks/V0.7.md).
+
 ## Intelligent memory management in v0.6.0
 
-Memories are ranked by how well they match: the share of query words found, BM25 relative to the best keyword hit, and semantic similarity. Semantic search also ranks memories apart from conversation history, so a memory that matches only in meaning stays a candidate when past chats fill the top results. Prompt hooks skip that step: they inject a memory found by meaning only if it also beats those chats. Matching filenames count as match evidence. Explicit feedback, source, category, project and freshness then act as tie-breakers, together worth at most 0.05 on a 0–1 relevance scale, so they order memories that match about equally well and never outrank a clearly better match. A view or search does not count as a vote. Prompt hooks prioritize one fact and one relevant passage before filling remaining space within the character budget. Temporary phrases such as `for this chat only` are excluded from automatic facts. Historical conversations remain searchable.
+Search uses source, category, matching filenames, project, freshness and explicit feedback alongside keyword and semantic retrieval. A view or search does not count as a vote. Prompt hooks prioritize one fact and one relevant passage before filling remaining space within the character budget. Temporary phrases such as `for this chat only` are excluded from automatic facts. Historical conversations remain searchable.
 
 | MCP tool | How to use it |
 |---|---|
