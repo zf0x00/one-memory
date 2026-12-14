@@ -126,6 +126,10 @@ def load_isolated_config(
     """Create a MemoryConfig isolated to base_dir while reusing a shared model cache."""
     tracked_keys = {
         "ONE_MEMORY_GEMINI_HOME": str(base_dir / ".gemini"),
+        "ONE_MEMORY_DIR": str(base_dir / ".gemini" / "memory"),
+        "ONE_MEMORY_DB": str(base_dir / ".gemini" / "memory" / "memory.sqlite"),
+        "ONE_MEMORY_ZVEC_DIR": str(base_dir / ".gemini" / "memory" / "zvec_index"),
+        "ONE_MEMORY_RECALL_SOCK": str(base_dir / ".gemini" / "memory" / "recall.sock"),
         "ONE_MEMORY_MODELS_DIR": str(models_cache_dir),
         "ONE_MEMORY_ENABLE_VECTORS": "true",
     }

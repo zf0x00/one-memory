@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-from .config import MemoryConfig, find_git_root, normalize_workspace_path
+from .config import MemoryConfig, find_git_root, normalize_workspace_path, workspace_family_match
 from .db import MemoryStore, recency_boost
+from .quality import priority, visible_memories
+from .transcript import indexed_chunks
 from .vector_store import ZvecVectorStore
 
 _RRF_K = 60.0
@@ -28,6 +30,14 @@ def hybrid_search(
     norm_ws = normalize_workspace_path(workspace_path)
     repo_root = find_git_root(norm_ws) if norm_ws else ""
 
+    def in_workspace(row: Any) -> bool:
+        # The SQLite record is authoritative if old vector metadata is stale.
+        if scope == "global":
+            return False
+        if not norm_ws:
+            return scope != "workspace"
+        return bool(workspace_family_match(row["workspace_path"], norm_ws, row["repo_root"], repo_root))
+
     with MemoryStore(config.db_path) as store:
         fts_res = store.search(
             query,
@@ -40,7 +50,7 @@ def hybrid_search(
 
         vec_hits: list[dict[str, Any]] = []
         vector_used = False
-        if use_vectors and query.strip():
+        if use_vectors and query.strip() and (scope != "workspace" or norm_ws):
             vstore = vector_store or ZvecVectorStore(config)
             if vstore.available():
                 try:
@@ -94,6 +104,12 @@ def hybrid_search(
                     ).fetchone()
                     if not row:
                         continue
+                    if category and row["category"] != category:
+                        continue
+                    if row["scope"] == "workspace" and not in_workspace(row):
+                        continue
+                    if row["scope"] == "global" and scope == "workspace":
+                        continue
                     mem_map[mid] = store._memory_row_to_dict(row)
                 vec_mem_rank += 1
                 recency = recency_boost(mem_map[mid].get("updated_at", ""), config.recency_half_life_days)
@@ -110,7 +126,7 @@ def hybrid_search(
                     continue
                 if cid not in sess_map:
                     sess = store.get_session(cid)
-                    if not sess:
+                    if not sess or not in_workspace(sess):
                         continue
                     sess_map[cid] = sess
                 vec_sess_rank += 1
@@ -130,10 +146,10 @@ def hybrid_search(
                 )
                 sess_map[cid]["vector_similarity"] = sim
             elif kind == "turn":
-                parts = hit["id"].split(":")
-                if len(parts) < 3:
+                parts = hit["id"].removeprefix("turn:").rsplit(":", 2)
+                if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit():
                     continue
-                cid, step_str = parts[1], parts[2]
+                cid, step_str, chunk_str = parts
                 if exclude_conversation_id and cid == exclude_conversation_id:
                     continue
                 tid = f"{cid}:{step_str}"
@@ -144,7 +160,10 @@ def hybrid_search(
                         "WHERE t.conversation_id = ? AND t.step_index = ?",
                         (cid, int(step_str)),
                     ).fetchone()
-                    if not row:
+                    if not row or not in_workspace(row):
+                        continue
+                    chunks = indexed_chunks(row["content"])
+                    if int(chunk_str) >= len(chunks):
                         continue
                     turn_map[tid] = {
                         "conversation_id": row["conversation_id"],
@@ -152,7 +171,7 @@ def hybrid_search(
                         "step_index": int(row["step_index"]),
                         "role": row["role"],
                         "workspace_path": row["workspace_path"],
-                        "snippet": row["content"][:500],
+                        "snippet": chunks[int(chunk_str)][:500],
                         "files": json.loads(row["files_json"] or "[]"),
                         "created_at": row["created_at"],
                     }
@@ -167,7 +186,29 @@ def hybrid_search(
                     )
                     turn_map[tid]["vector_similarity"] = sim
 
-    memories = sorted(mem_map.values(), key=lambda x: mem_scores.get(x["id"], 0.0), reverse=True)[:limit]
+    # These factors exceed the gap between neighbouring reciprocal ranks (about 0.00026),
+    # so they could lift a memory that matched some query words over one that matched all
+    # of them. When any memory matched every word, the others keep only query-specific
+    # evidence and penalties.
+    full_match = any(item.get("all_terms_matched") for item in mem_map.values())
+    for mid, item in mem_map.items():
+        factors = priority(item, query)
+        if norm_ws and item["workspace_path"] == norm_ws:
+            factors["project"] = .0007
+        # Semantic-only hits already include recency. Category alone is weak
+        # evidence when there is no lexical overlap with the request.
+        if "score" not in item:
+            factors.pop("importance")
+        elif item["category"] not in ("decision", "architecture", "preference"):
+            factors["freshness"] = round(recency_boost(item["updated_at"], config.recency_half_life_days) * .002, 6)
+        if full_match and not item.get("all_terms_matched"):
+            withheld = sum(value for key, value in factors.items() if value > 0 and key != "file")
+            if withheld:
+                factors["partial_match"] = -round(withheld, 6)
+        item["ranking"] = {"retrieval": round(mem_scores[mid], 6), **factors}
+        item["rank_score"] = round(mem_scores[mid] + sum(factors.values()), 6)
+    ranked = sorted(mem_map.values(), key=lambda x: x["rank_score"], reverse=True)
+    memories = visible_memories(ranked)[:limit]
     for item in memories:
         item["rrf_score"] = round(mem_scores.get(item["id"], 0.0), 5)
 

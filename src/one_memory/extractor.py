@@ -10,6 +10,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
+from .plans import checklist, open_summary
+from .quality import canonical_command, is_example
+
 _SENTENCE_SPLIT_RE = re.compile(
     r"(?<!e\.g)(?<!i\.e)(?<!etc)(?<!vs)(?<!Dr)(?<!Mr)(?<=[.!?])\s+(?=[A-Z0-9*\"'`\[])|\n+"
 )
@@ -34,7 +37,7 @@ _BUGFIX_RE = re.compile(
 _TEST_BUILD_CMD_RE = re.compile(
     r"(?:^|\s|/)((?:pytest|uv run pytest|npm (?:run )?(?:test|build|lint)|"
     r"pnpm (?:test|build|lint)|yarn (?:test|build|lint)|cargo (?:test|build|check)|"
-    r"go test|ruff check|mypy|vitest|playwright test)\b[^\n;&|\"']{0,80})"
+    r"go test|ruff check|mypy|vitest|playwright test)\b[^\n;&|\"']{0,200})"
 )
 
 
@@ -73,27 +76,6 @@ def _clean_extracted_sentence(text: str) -> str:
     return cleaned.strip(" *")
 
 
-def _extract_open_tasks(brain_dir: Optional[Path]) -> str:
-    """Extract pending or in-progress checklist items from brain task.md."""
-    if not brain_dir:
-        return ""
-    task_file = brain_dir / "task.md"
-    if not task_file.is_file():
-        return ""
-    try:
-        raw = task_file.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    pending: list[str] = []
-    for line in raw.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("- [ ] ") or stripped.startswith("- [/] "):
-            item = re.sub(r"\s+", " ", stripped[6:].strip())
-            if item:
-                pending.append(item[:80])
-                if len(pending) >= 4:
-                    break
-    return "; ".join(pending)
 def _extract_artifact_memories(brain_dir: Optional[Path]) -> list[dict[str, Any]]:
     """Mine concise decisions and completed milestones from walkthrough/plan artifacts."""
     if not brain_dir:
@@ -127,23 +109,19 @@ def _extract_artifact_memories(brain_dir: Optional[Path]) -> list[dict[str, Any]
     return out
 
 
-def _normalize_command_family(cmd: str) -> str:
-    """Collapse transient flags (-q, -v) so duplicate pytest/test commands merge."""
-    cleaned = re.sub(r"\s+", " ", cmd.strip().rstrip("\"'`),;"))
-    cleaned = re.sub(r"\s+-(?:q|v|s)\b", "", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
-
-
-def _extract_command_memories(tool_commands: list[str]) -> list[dict[str, Any]]:
+def _extract_command_memories(tool_commands: list[str], workspace_path: str) -> list[dict[str, Any]]:
     """Extract recurring build/test runner conventions observed in tool executions."""
     if not tool_commands:
         return []
     seen_cmds: dict[str, int] = {}
     for raw_cmd in tool_commands:
-        if len(raw_cmd) > 200 or "<<" in raw_cmd or "\n" in raw_cmd:
+        if "<<" in raw_cmd or "\n" in raw_cmd:
+            continue
+        raw_cmd = canonical_command(raw_cmd, workspace_path)
+        if len(raw_cmd) > 200:
             continue
         for match in _TEST_BUILD_CMD_RE.findall(raw_cmd):
-            norm = _normalize_command_family(match)
+            norm = canonical_command(match, workspace_path)
             if len(norm) >= 6:
                 seen_cmds[norm] = seen_cmds.get(norm, 0) + 1
     out: list[dict[str, Any]] = []
@@ -168,6 +146,7 @@ def summarize_session(
     existing_title: str = "",
     existing_preview: str = "",
     existing_open_tasks: str = "",
+    task_plan: list[dict[str, str]] | None = None,
 ) -> dict[str, str]:
     """Build a compact structured summary from conversation turns and brain artifacts."""
     user_turns = [t["content"] for t in turns if t.get("role") == "user" and t.get("content")]
@@ -210,7 +189,8 @@ def summarize_session(
         parts.append(f"Goal: {user_goal}")
     if key_outcomes:
         parts.append(f"Outcome: {key_outcomes}")
-    open_tasks = _extract_open_tasks(brain_dir) or existing_open_tasks.strip()
+    plan_items = task_plan if task_plan is not None else checklist(brain_dir)
+    open_tasks = open_summary(plan_items) if plan_items is not None else existing_open_tasks.strip()
     if open_tasks:
         parts.append(f"Open tasks: {open_tasks}")
     if files_touched:
@@ -244,7 +224,7 @@ def _extract_memories_llm(
         "Extract at most 4 durable project facts, user preferences, architectural decisions, or bug root causes "
         "from this transcript excerpt. Return strict JSON array of objects with keys: "
         '{"content": "...", "category": "fact|decision|preference|bugfix|architecture|convention", "confidence": 0.85}. '
-        "Skip trivial chatter.\n\n"
+        "Skip examples, quotes, temporary instructions and unconfirmed suggestions.\n\n"
         + excerpt
     )
     try:
@@ -313,6 +293,7 @@ def extract_memories(
     max_items: int = 6,
     brain_dir: Optional[Path] = None,
     tool_commands: Optional[list[str]] = None,
+    workspace_path: str = "",
     llm_provider: str = "",
     llm_model: str = "",
     llm_url: str = "",
@@ -324,12 +305,13 @@ def extract_memories(
     def _add(item: dict[str, Any]) -> bool:
         sentence = item["content"].strip()
         low = sentence.lower()
-        if low in seen_lower:
+        if is_example(sentence) or low in seen_lower:
             return False
         seen_lower.add(low)
         candidates.append(item)
         return len(candidates) >= max_items
 
+    filtered_turns = []
     for turn in turns:
         role = turn.get("role", "")
         raw_content = str(turn.get("content", ""))
@@ -338,6 +320,12 @@ def extract_memories(
         cleaned_block = _CODE_FENCE_RE.sub(" ", raw_content)
         cleaned_block = _MD_LINK_RE.sub(r"\1", cleaned_block)
 
+        cleaned_block = "\n".join(
+            line for line in cleaned_block.splitlines()
+            if not is_example(_clean_extracted_sentence(line))
+        )
+        if cleaned_block.strip() and llm_provider:
+            filtered_turns.append({**turn, "content": cleaned_block})
         for piece in _SENTENCE_SPLIT_RE.split(cleaned_block):
             sentence = _clean_extracted_sentence(piece)
             if len(sentence) < 24 or len(sentence) > 280:
@@ -349,7 +337,12 @@ def extract_memories(
 
             category = ""
             confidence = 0.0
-            if role == "user" and _PREFERENCE_RE.search(sentence):
+            if role == "user" and re.match(
+                r"^correction:\s+[\w .-]{2,80}?(?: is | = |: )\S", sentence, re.I
+            ):
+                category = "decision"
+                confidence = 0.9
+            elif role == "user" and _PREFERENCE_RE.search(sentence):
                 category = "preference"
                 confidence = 0.85
             elif _BUGFIX_RE.search(sentence):
@@ -358,9 +351,6 @@ def extract_memories(
             elif _DECISION_RE.search(sentence):
                 category = "decision"
                 confidence = 0.78
-            elif role == "assistant" and _PREFERENCE_RE.search(sentence):
-                category = "convention"
-                confidence = 0.72
 
             if category and _add(
                 {
@@ -376,13 +366,13 @@ def extract_memories(
         if _add(art_item):
             return candidates
 
-    for cmd_item in _extract_command_memories(tool_commands or []):
+    for cmd_item in _extract_command_memories(tool_commands or [], workspace_path):
         if _add(cmd_item):
             return candidates
 
     if llm_provider and len(candidates) < max_items:
         for llm_item in _extract_memories_llm(
-            turns,
+            filtered_turns,
             llm_provider=llm_provider,
             llm_model=llm_model,
             llm_url=llm_url,

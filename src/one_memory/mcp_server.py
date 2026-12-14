@@ -8,6 +8,7 @@ import os
 import socket
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable, TextIO
@@ -15,6 +16,9 @@ from typing import Any, Callable, TextIO
 from . import __version__
 from .config import MemoryConfig, find_git_root, normalize_workspace_path
 from .db import VALID_CATEGORIES, VALID_SCOPES, MemoryStore
+from .handover import Project
+from .intelligence import Review
+from .plans import STATES
 from .importer import import_all_surfaces
 from .search import hybrid_search
 from .vector_store import ZvecVectorStore
@@ -44,6 +48,8 @@ def _compact_memory(item: dict[str, Any]) -> dict[str, Any]:
         "workspace_path": item.get("workspace_path", ""),
         "updated_at": item.get("updated_at", ""),
     }
+    if "rank_score" in item:
+        out["rank_score"] = item["rank_score"]
     if item.get("tags"):
         out["tags"] = list(item["tags"])[:8]
     if item.get("source_conversation_id"):
@@ -126,7 +132,63 @@ def _enforce_budget(
         payload[longest_key].pop()
     return payload
 
+def _review_tool(name: str, description: str, fields: dict, required: tuple = ()) -> dict:
+    return {"name": "memory_" + name, "description": description, "inputSchema": {
+        "type": "object", "required": list(required), "properties": {
+            "workspace_path": {"type": "string"}, "scope": {"type": "string", "enum": ["workspace", "global"]},
+            "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1},
+            **fields,
+        }}}
+
+
+_ID = {"memory_id": {"type": "string"}}
+_REVIEW_TOOLS = [
+    _review_tool("feedback", "Set or clear feedback on an active fact. Incorrect hides it from recall.",
+                 {**_ID, "value": {"type": "string", "enum": ["useful", "irrelevant", "incorrect", "clear"]}},
+                 ("memory_id", "value")),
+    _review_tool("history", "Show observations and replacement history, including flagged facts.", _ID, ("memory_id",)),
+    _review_tool("conflicts", "List possible conflicting settings and rules for review. Does not change facts.", {}),
+    _review_tool("consolidate", "Preview automatic groups. Use separate or group with memory_id to override. "
+                 "Preview with memory_id also suggests semantic neighbors for review.",
+                 {**_ID, "action": {"type": "string", "enum": ["preview", "separate", "group"]}}),
+    _review_tool("explain", "Replay a query and explain the current rank of one fact in the top 15.",
+                 {**_ID, "query": {"type": "string"}}, ("memory_id", "query")),
+    {"name": "memory_health", "description": "Check local database, server version and vector backlog. "
+     "Optional vector verification checks every expected ID.",
+     "inputSchema": {"type": "object", "properties": {"verify_vectors": {"type": "boolean"}}}},
+]
+
+
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    *_REVIEW_TOOLS,
+    {
+        "name": "memory_handover",
+        "description": "Resume a project with the last goal, outcome, files, open tasks and current decisions.",
+        "inputSchema": {"type": "object", "properties": {
+            "workspace_path": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 15},
+        }},
+    },
+    {
+        "name": "memory_decisions",
+        "description": "Inspect project decision history, including replacements. Filter by any linked memory ID.",
+        "inputSchema": {"type": "object", "properties": {
+            "workspace_path": {"type": "string"}, "memory_id": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 15},
+            "offset": {"type": "integer", "minimum": 0},
+        }},
+    },
+    {
+        "name": "memory_task",
+        "description": "List project tasks, or set a task status using its ID or exact text. List includes completed tasks.",
+        "inputSchema": {"type": "object", "properties": {
+            "workspace_path": {"type": "string"},
+            "action": {"type": "string", "enum": ["list", "set"], "default": "list"},
+            "task_id": {"type": "string"}, "text": {"type": "string", "maxLength": 500},
+            "status": {"type": "string", "enum": list(STATES)},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 15},
+            "offset": {"type": "integer", "minimum": 0},
+        }},
+    },
     {
         "name": "memory_search",
         "description": (
@@ -278,6 +340,9 @@ class MemoryMCPServer:
         self._vector_store = ZvecVectorStore(config)
         self._search_lock = threading.Lock()
         self._handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+            "memory_handover": self._tool_handover,
+            "memory_decisions": self._tool_decisions,
+            "memory_task": self._tool_task,
             "memory_search": self._tool_search,
             "memory_save": self._tool_save,
             "memory_forget": self._tool_forget,
@@ -286,6 +351,58 @@ class MemoryMCPServer:
             "memory_reindex": self._tool_reindex,
             "memory_prune": self._tool_prune,
         }
+
+        for tool in _REVIEW_TOOLS:
+            name = tool["name"]
+            self._handlers[name] = lambda args, name=name: self._review(name, args)
+
+    def _review(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if name == "memory_health":
+            from .doctor import diagnostics
+            return diagnostics(self.config, verify_vectors=args.get("verify_vectors") is True)
+
+        ws = self._default_ws(args)
+        mid = str(args.get("memory_id", ""))
+        scope = str(args.get("scope", "workspace"))
+        with MemoryStore(self.config.db_path) as store:
+            review = Review(store, ws, scope)
+            if name == "memory_feedback":
+                return review.feedback(mid, str(args.get("value", "")))
+            if name == "memory_history":
+                return self._page("observations", review.history(mid), args)
+            if name == "memory_conflicts":
+                return self._page("conflicts", review.conflicts(), args)
+            if name == "memory_consolidate":
+                action = str(args.get("action", "preview"))
+                if mid:
+                    item = review.get(mid)
+                data = self._page("groups", review.groups(action, mid), args)
+                data["action"] = action
+                if mid and action == "preview" and self._vector_store.available():
+                    with self._search_lock:
+                        hits = self._vector_store.search(item["content"], workspace_path=ws if scope == "workspace" else "",
+                            repo_root=review.repo if scope == "workspace" else "", scope=scope, doc_kind="memory",
+                            category=item["category"], topk=10)
+                    allowed = {i["id"] for i in review.active() if i["workspace_path"] == item["workspace_path"]}
+                    data["review_only"] = [{"id": h["id"], "similarity": h["similarity"]} for h in hits
+                                           if h["id"] != mid and h["id"] in allowed and h["similarity"] >= .85]
+                return _enforce_budget(data, ("groups", "review_only"))
+            item = review.get(mid)
+        query = str(args.get("query", "")).strip()
+        if not query:
+            raise ValueError("query is required")
+        with self._search_lock:
+            hits = hybrid_search(self.config, query, workspace_path=ws, scope=scope, limit=15,
+                                 vector_store=self._vector_store)
+        data = {"id": mid, "feedback": item["feedback"], "status": item["status"],
+                "source_app": item["source_app"], "source_type": item["source_type"],
+                "vector_search_used": hits["vector_search_used"], "rank": None}
+        for rank, hit in enumerate(hits["memories"], 1):
+            if hit["id"] == mid:
+                data.update(rank=rank, factors=hit["ranking"], score=hit["rank_score"],
+                            keyword_score=hit.get("score"), similarity=hit.get("vector_similarity"))
+                break
+        return data
 
     def _default_ws(self, args: dict[str, Any]) -> str:
         raw = args.get("workspace_path")
@@ -306,6 +423,47 @@ class MemoryMCPServer:
             or os.environ.get("CODEX_THREAD_ID")
             or ""
         )
+
+    def _tool_handover(self, args: dict[str, Any]) -> dict[str, Any]:
+        limit = max(1, min(15, int(args.get("limit", 5))))
+        with MemoryStore(self.config.db_path) as store:
+            data = Project(store, self._default_ws(args)).handover(
+                exclude=self._current_conv_id(), limit=limit,
+            )
+        for decision in data["decisions"]:
+            decision["content"] = _truncate_text(decision["content"], 360)
+        return _enforce_budget(data, ("recent_sessions", "open_tasks", "decisions"))
+
+    @staticmethod
+    def _page(key: str, items: list[dict[str, Any]], args: dict[str, Any]) -> dict[str, Any]:
+        offset = max(0, int(args.get("offset", 0)))
+        limit = max(1, min(15, int(args.get("limit", 8))))
+        data = {key: items[offset:offset + limit], "total": len(items), "offset": offset}
+        _enforce_budget(data, (key,), max_chars=MCP_MAX_RESPONSE_CHARS - 50)
+        data["has_more"] = offset + len(data[key]) < len(items)
+        return data
+
+    def _tool_decisions(self, args: dict[str, Any]) -> dict[str, Any]:
+        with MemoryStore(self.config.db_path) as store:
+            items = Project(store, self._default_ws(args)).decisions(
+                history=True, memory_id=str(args.get("memory_id", "")),
+            )
+        for item in items:
+            item["content"] = _truncate_text(item["content"], 1000)
+        return self._page("decisions", items, args)
+
+    def _tool_task(self, args: dict[str, Any]) -> dict[str, Any]:
+        with MemoryStore(self.config.db_path) as store:
+            project = Project(store, self._default_ws(args))
+            action = args.get("action", "list")
+            if action == "list":
+                return self._page("tasks", project.tasks(), args)
+            if action != "set":
+                raise ValueError("Expected list or set")
+            return project.update_task(
+                status=args.get("status", ""), text=args.get("text", ""), task_id=args.get("task_id", ""),
+                source_app=self.config.harness, conversation_id=self._current_conv_id(),
+            )
 
     def _tool_search(self, args: dict[str, Any]) -> dict[str, Any]:
         query = str(args.get("query", "")).strip()
@@ -342,7 +500,7 @@ class MemoryMCPServer:
         """Serve warm hybrid search over the local UNIX domain socket for PreInvocation."""
         query = str(req.get("query", "")).strip()
         if not query:
-            return {"memories": [], "turns": [], "vector_search_used": False}
+            return {"server_version": __version__, "memories": [], "turns": [], "vector_search_used": False}
         ws = normalize_workspace_path(str(req.get("workspace_path", "")))
         exclude_id = str(req.get("exclude_conversation_id", ""))
         limit = max(1, min(10, int(req.get("limit", 5))))
@@ -388,10 +546,10 @@ class MemoryMCPServer:
         if vstore.available():
             try:
                 with self._search_lock:
-                    if replaces_id:
+                    if replaces_id and replaces_id != saved["id"]:
                         vstore.delete_ids([replaces_id])
                     repo_root = find_git_root(saved["workspace_path"]) if saved["workspace_path"] else ""
-                    vstore.upsert_items(
+                    written = vstore.upsert_items(
                         [
                             {
                                 "id": saved["id"],
@@ -405,7 +563,10 @@ class MemoryMCPServer:
                             }
                         ]
                     )
-                vector_synced = True
+                if written == 1:
+                    with MemoryStore(self.config.db_path) as store:
+                        store.mark_vectors_synced(memory_ids=[saved["id"]])
+                    vector_synced = True
             except Exception:
                 vector_synced = False
 
@@ -438,7 +599,7 @@ class MemoryMCPServer:
             memories = store.list_memories(
                 workspace_path=ws, scope=scope, category=category, limit=limit
             )
-            sessions = store.list_recent_sessions(
+            sessions = [] if scope == "global" else store.list_recent_sessions(
                 workspace_path=ws,
                 exclude_conversation_id=exclude_id,
                 limit=min(limit, 8),
@@ -594,12 +755,60 @@ class RecallSocketServer:
         self.socket_path = Path(socket_path)
         self.lock_path = Path(str(self.socket_path) + ".lock")
         self._lock_file: Any = None
-        self._owns_socket = False
+        self._inode: int | None = None
+        self._monitor: threading.Thread | None = None
         self._sock: socket.socket | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
+    def supervise(self, interval: float = 2.0) -> None:
+        """Let surviving stdio clients take over after a server exits or loses its listener."""
+        from .hooks import _query_warm_recall_socket
+
+        self.start()
+
+        def monitor():
+            from .doctor import background_audit
+            raw = os.environ.get("ONE_MEMORY_AUDIT_SECONDS", "0")
+            period = max(60, int(raw)) if raw.isdigit() and 0 < len(raw) < 10 and int(raw) else 0
+            due = time.monotonic() + period
+            audit = None
+            delay = interval
+            misses = 0
+            while not self._stop_event.wait(delay):
+                if self._sock is not None:
+                    if self._owns_path() and self._thread and self._thread.is_alive():
+                        if _query_warm_recall_socket(self.mcp_server.config, query="", workspace_path="",
+                                                    exclude_conversation_id="") is not None:
+                            misses = 0
+                            if period and time.monotonic() >= due and (not audit or not audit.is_alive()):
+                                due = time.monotonic() + period
+                                cfg = self.mcp_server.config
+                                if cfg.enable_vectors and cfg.db_path.is_file():
+                                    audit = threading.Thread(target=background_audit, args=(cfg,), daemon=True)
+                                    audit.start()
+                            continue
+                        misses += 1
+                        if misses < 3:
+                            continue
+                    self._disconnect()
+                if self.start():
+                    delay, misses = interval, 0
+                else:
+                    delay = min(10.0, delay * 2)
+
+        self._monitor = threading.Thread(target=monitor, daemon=True)
+        self._monitor.start()
+
+    def _owns_path(self) -> bool:
+        try:
+            return self._inode is not None and self.socket_path.lstat().st_ino == self._inode
+        except OSError:
+            return False
+
     def start(self) -> bool:
+        if self._sock is not None or self._stop_event.is_set():
+            return False
         try:
             self.socket_path.parent.mkdir(parents=True, exist_ok=True)
             lock_handle = open(self.lock_path, "a+", encoding="utf-8")
@@ -611,21 +820,31 @@ class RecallSocketServer:
                 return False
 
             self._lock_file = lock_handle
-            self._owns_socket = True
-            if self.socket_path.exists():
-                self.socket_path.unlink()
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            if self.socket_path.exists() or self.socket_path.is_symlink():
+                if self.socket_path.is_symlink() or not self.socket_path.is_socket():
+                    self._release_lock()
+                    return False
+                # A live older listener may not use the lock. Only unlink a refused socket.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(.1)
+                    try:
+                        probe.connect(str(self.socket_path))
+                    except ConnectionRefusedError:
+                        self.socket_path.unlink()
+                    else:
+                        self._release_lock()
+                        return False
+            sock = self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.bind(str(self.socket_path))
+            self._inode = self.socket_path.lstat().st_ino
             os.chmod(self.socket_path, 0o600)
             sock.listen(8)
             sock.settimeout(0.5)
-            self._sock = sock
-            self._thread = threading.Thread(target=self._serve_loop, daemon=True)
+            self._thread = threading.Thread(target=self._serve_loop, args=(sock,), daemon=True)
             self._thread.start()
             return True
         except OSError:
-            self._sock = None
-            self._release_lock()
+            self._disconnect()
             return False
 
     def _release_lock(self) -> None:
@@ -640,11 +859,10 @@ class RecallSocketServer:
                 pass
             self._lock_file = None
 
-    def _serve_loop(self) -> None:
-        assert self._sock is not None
-        while not self._stop_event.is_set():
+    def _serve_loop(self, listener: socket.socket) -> None:
+        while listener is self._sock and not self._stop_event.is_set():
             try:
-                conn, _ = self._sock.accept()
+                conn, _ = listener.accept()
             except socket.timeout:
                 continue
             except OSError:
@@ -668,18 +886,23 @@ class RecallSocketServer:
 
     def close(self) -> None:
         self._stop_event.set()
+        if self._monitor:
+            self._monitor.join()
+        self._disconnect()
+
+    def _disconnect(self) -> None:
         if self._sock is not None:
             try:
                 self._sock.close()
             except OSError:
                 pass
             self._sock = None
-        if self._owns_socket and self.socket_path.exists():
+        if self._owns_path():
             try:
                 self.socket_path.unlink()
             except OSError:
                 pass
-        self._owns_socket = False
+        self._inode = None
         self._release_lock()
 
 
@@ -700,7 +923,7 @@ def serve_stdio(
         else None
     )
     if recall_sock:
-        recall_sock.start()
+        recall_sock.supervise()
 
     try:
         for raw_line in in_stream:

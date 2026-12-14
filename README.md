@@ -23,6 +23,60 @@ Out of the box, opening a new chat — or switching between **Antigravity**, **C
 
 ---
 
+## Intelligent memory management in v0.6.0
+
+Search now uses source, category, matching filenames, project, freshness and explicit feedback alongside keyword and semantic retrieval. A view or search does not count as a vote. Prompt hooks prioritize one fact and one relevant passage before filling remaining space within the character budget. Temporary phrases such as `for this chat only` are excluded from automatic facts. Historical conversations remain searchable.
+
+| MCP tool | How to use it |
+|---|---|
+| `memory_explain` | Supply `query` and `memory_id` to replay a top-15 search and inspect score contributions. The rank can change with search scope, limit and index updates. |
+| `memory_feedback` | Set `value` to `useful`, `irrelevant`, `incorrect` or `clear` for a `memory_id`. The latest vote replaces the previous one. Incorrect facts disappear from ordinary fact recall until cleared. |
+| `memory_history` | Supply a `memory_id` to trace replacements and distinct app, conversation and source combinations. Upgrades can backfill only the source retained by the previous version. |
+| `memory_conflicts` | Review possible conflicts such as two values for the same setting or opposing rules. Confirm a replacement with `memory_save` and `replaces_id`. |
+| `memory_consolidate` | Preview automatically grouped prose and verification commands. Use `action=separate` with a `memory_id` to opt it out, or `action=group` to restore grouping. Preview with an ID can suggest semantic neighbors for manual review. |
+| `memory_health` | Inspect SQLite, vector backlog and warm server version. Set `verify_vectors=true` for a full ID check. |
+
+Review tools default to the current project. Pass `workspace_path` for a different project or `scope=global` for global facts. Grouping happens at read time and preserves source rows. Semantic similarity alone never merges records. Conflict detection uses limited text patterns and can miss paraphrases or flag legitimate differences.
+
+Reload long-running MCP clients after upgrading. Running v0.6 clients retry socket ownership with backoff if the listener exits. The owner checks its listener and rebinds after a lost socket or three failed probes. Keyword fallback still works without an MCP client. Set `ONE_MEMORY_AUDIT_SECONDS=3600` for hourly background vector verification while a v0.6 server owns the socket. This optional audit records counts for `doctor` and leaves repairs manual.
+
+See the [Claude Code and local benchmark comparison](benchmarks/V0.6.md).
+
+## Repair missing vectors in v0.5.0
+
+If `doctor --verify-vectors` reports missing entries even when the pending queue is empty, preview the affected counts and then repair the index from SQLite.
+
+```bash
+.venv/bin/one-memory sync-vectors --repair-missing --dry-run
+.venv/bin/one-memory sync-vectors --repair-missing
+```
+
+Use `--workspace /absolute/project/path` on both commands to include only that project and shared global facts. The preview checks IDs without embedding text or changing sync flags. Repair requires an existing compatible index. It checks presence only and cannot detect outdated embedding values.
+
+Repair queues each affected source row once, then runs the usual sync, including previously pending work. A missing chunk causes the entire turn to be embedded again. The JSON output shows missing document counts before and after, newly queued rows, and total vectors written. Repair exits with a nonzero status if any expected IDs are still missing. The default limit is 500 pending turns per run. Repeat the command to resume or add `--max-turns 0` to finish the whole queue.
+
+## Project handovers in v0.4.0
+
+From a project directory, run `one-memory handover` for recent progress, unfinished tasks and active decisions. Use `one-memory task` to list task IDs, `one-memory task --id TASK_ID --status completed` to close a task, and `one-memory decisions --memory-id MEMORY_ID` to trace revisions. All three accept `--workspace`.
+
+## Recall and recovery in v0.3.0
+
+OneMemory now filters by project before limiting keyword results. A busy project can no longer push a different project's keyword hits out of the candidate list. Hooks track the facts they actually show and reset that history when a chat is cleared or compacted. Keyword matches remain available if semantic search goes offline.
+
+Automatic extraction skips common examples, quotes, benchmark tables and temporary instructions. Assistant suggestions alone no longer establish user preferences. Existing example-like automatic facts and duplicate verification commands are hidden from normal recall. The underlying rows and conversation history remain intact. Explicit saves take precedence. These filters use text patterns and can miss ambiguous examples.
+
+Run these commands from the OneMemory checkout.
+
+```bash
+.venv/bin/one-memory --version
+.venv/bin/one-memory doctor --verify-vectors
+.venv/bin/one-memory sync-vectors --max-turns 500
+```
+
+- `doctor` checks SQLite, reports filtered rows and pending vector work, and probes the shared recall socket without searching your chats. A responding server with a null version predates version reporting. Reload long-running MCP clients after an upgrade. Hooks load the code on every invocation.
+- `sync-vectors` retries unfinished writes from SQLite. It processes pending facts and summaries first, then examines up to 500 pending turns by default. Use `--workspace /absolute/project/path` for one project or `--max-turns 0` for the entire queue. Short messages and tool-only summaries stay searchable by keyword. Completed batches survive an interruption.
+- A zero backlog means no eligible rows are waiting according to SQLite. Use `doctor --verify-vectors` for a slower check of every expected document ID against the live index. It reports missing IDs and exits with a nonzero status if any are absent. It does not recompute embedding values.
+
 ## Harness Support Matrix
 
 | Harness | Auto-Installer | Lifecycle Hooks (Auto-Inject) | Background Transcript Auto-Ingest | Shared MCP Tools | Rules & Skill |
@@ -402,11 +456,11 @@ Tip: Paste [`plugin/rules/AGENTS.md`](plugin/rules/AGENTS.md) into the client's 
 
 1. **Cross-Harness Lifecycle Hooks ([`src/one_memory/hooks.py`](src/one_memory/hooks.py))**
    - **`SessionStart` / `sessionStart`**: Refreshes recently modified or newly created workspace sessions across Antigravity, Claude Code, and Codex (including git worktrees), reads shared facts and recent sessions, and injects `<ONE_MEMORY>` in each harness's native schema (`injectSteps` for Antigravity, `hookSpecificOutput.additionalContext` for Claude Code / Codex / Gemini CLI, `additional_context` for Cursor).
-   - **`PreInvocation` / `UserPromptSubmit` / `BeforeAgent` / `beforeSubmitPrompt`**: Runs once per unique user prompt (deduped across multi-step tool loops) and skips trivial confirmations (`"yes"`, `"continue"`, `"ok"`). Queries the shared warm `RecallSocketServer` (`AF_UNIX`) for **`~12 ms`** hybrid semantic + BM25 recall without reloading ONNX weights.
+   - **`PreInvocation` / `UserPromptSubmit` / `BeforeAgent` / `beforeSubmitPrompt`**: Runs once per unique user prompt (deduped across multi-step tool loops) and skips trivial confirmations (`"yes"`, `"continue"`, `"ok"`). Queries the shared warm `RecallSocketServer` (`AF_UNIX`) for hybrid semantic + BM25 recall without reloading ONNX weights.
    - **`Stop` / `SessionEnd` / `AfterAgent` / `stop`**: Spawns a detached background worker to incrementally parse Antigravity `transcript.jsonl`, Claude Code `~/.claude/projects/*/*.jsonl`, or Codex `~/.codex/sessions/**/rollout-*.jsonl`, extract durable decisions/conventions/bugfixes (plus pending plan/todo tasks), and sync `zvec` embeddings.
 2. **Bounded Stdio MCP Server ([`src/one_memory/mcp_server.py`](src/one_memory/mcp_server.py))**
    - Concurrent MCP processes across multiple open harnesses coordinate via `fcntl.flock` on `recall.sock.lock` so only one warm `RecallSocketServer` holds the socket without clobbering sibling clients.
-   - Exposes `memory_search`, `memory_save`, `memory_forget`, `memory_list`, `memory_session_detail` (with `offset` paging), `memory_reindex` (with optional `surfaces`), and `memory_prune` over JSON-RPC 2.0 `stdio`.
+   - Exposes `memory_handover`, `memory_task`, `memory_decisions`, `memory_search`, `memory_save`, `memory_forget`, `memory_list`, `memory_session_detail` (with `offset` paging), `memory_reindex` (with optional `surfaces`), and `memory_prune` over JSON-RPC 2.0 `stdio`.
    - Enforces a strict **`7,500`-character** compact JSON payload cap across search, list, and detail tools so responses stay inline (~1.8K tokens max) and never bloat context windows.
 3. **Cross-Harness Backfill & Worktree Alignment ([`src/one_memory/importer.py`](src/one_memory/importer.py))**
    - Resolves git worktree `.git` pointer files back to the main repository root so `.claude/worktrees/*` and Codex threads share memory seamlessly with main workspace checkouts.
@@ -415,6 +469,8 @@ Tip: Paste [`plugin/rules/AGENTS.md`](plugin/rules/AGENTS.md) into the client's 
 ---
 
 ## Benchmarks & Measured Results
+
+See the [v0.3.0 comparison](benchmarks/RESULTS.md) for the current production search benchmark and recall stress tests. The following measurements are historical results from the previous implementation.
 
 Measured on **Apple Silicon (`macOS-26.6.2-arm64`, Python `3.12.13`, `zvec 0.8.1`, `fastembed 0.9.1`, `BAAI/bge-small-en-v1.5`)**:
 
@@ -453,7 +509,7 @@ Measured on **Apple Silicon (`macOS-26.6.2-arm64`, Python `3.12.13`, `zvec 0.8.1
 
 ## Reproduce Benchmarks & Tests
 
-Run the full regression suite (`29` unit + end-to-end cross-harness MCP/hook/`zvec` tests):
+Run the regression suite, including cross-harness MCP, hook and `zvec` tests.
 
 ```bash
 .venv/bin/pytest -v tests
@@ -462,7 +518,8 @@ Run the full regression suite (`29` unit + end-to-end cross-harness MCP/hook/`zv
 Run the **reproducible synthetic benchmark** (isolated temporary SQLite + `zvec`, safe for clean machines and CI):
 
 ```bash
-.venv/bin/python benchmarks/run_benchmark.py --synthetic-only
+.venv/bin/python benchmarks/recall_reliability.py
+.venv/bin/python benchmarks/run_benchmark.py --synthetic-only --iterations 20
 ```
 
 Run the **full local benchmark** (adds FTS5 backfill throughput, disk footprint, and warm MCP latency against your own `~/.gemini/memory` data if present):
@@ -483,6 +540,7 @@ Run the **full local benchmark** (adds FTS5 backfill throughput, disk footprint,
 
 Exposed MCP tools ([`src/one_memory/mcp_server.py`](src/one_memory/mcp_server.py)):
 - `memory_list`: List active memories and recent session summaries across connected harnesses (recommended first call for recaps; `limit` default `8`, max `20`).
+- `memory_handover` / `memory_task` / `memory_decisions` provide project context, task updates and decision history.
 - `memory_search`: Hybrid BM25 + `zvec` RRF search across memories, sessions, and turns (`limit` default `6`, max `15`).
 - `memory_session_detail`: Paginated (`limit` default `10`, max `25`, plus `offset`) turn-by-turn inspection for a single `conversation_id`.
 - `memory_save` / `memory_forget`: Save or supersede (`replaces_id`) structured workspace or global facts (`fact`, `decision`, `preference`, `bugfix`, `architecture`, `convention`, `todo`), or delete stale memories.

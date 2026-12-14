@@ -18,9 +18,10 @@ from .config import (
     workspace_family_match,
 )
 from .db import MemoryStore, utc_now_iso
+from .plans import checklist
 from .extractor import extract_memories, summarize_session
 from .transcript import (
-    chunk_text,
+    indexed_chunks,
     infer_brain_dir,
     inspect_transcript_meta,
     parse_transcript,
@@ -110,6 +111,11 @@ def _stat_file(path: Path) -> tuple[int, int]:
         return 0, 0
 
 
+def _task_mtime(transcript_path: Path) -> int:
+    brain = infer_brain_dir(transcript_path)
+    return _stat_file(brain / "task.md")[1] if brain else 0
+
+
 def _is_unchanged_session(existing: Optional[dict[str, Any]], transcript_path: Path, size: int, mtime_ns: int) -> bool:
     if not existing or size <= 0:
         return False
@@ -120,6 +126,7 @@ def _is_unchanged_session(existing: Optional[dict[str, Any]], transcript_path: P
     return (
         int(existing.get("transcript_size", 0)) == size
         and int(existing.get("transcript_mtime_ns", 0)) == mtime_ns
+        and int(existing.get("task_mtime_ns", 0)) == _task_mtime(transcript_path)
     )
 
 
@@ -139,12 +146,21 @@ def sync_pending_vectors(
     *,
     workspace_path: str = "",
     max_turns: int = 0,
+    require_existing: bool = False,
 ) -> int:
     """Embed and upsert pending memories, sessions (prioritized), and turn chunks into zvec."""
     if not vstore.available():
         return 0
     if vstore.needs_rebuild():
+        if require_existing:
+            raise RuntimeError("Index changed during repair")
         store.reset_vector_sync_flags()
+
+    def write_batch(items: list[dict[str, Any]]) -> int:
+        written = vstore.upsert_items(items, require_existing=True) if require_existing else vstore.upsert_items(items)
+        if written != len(items):
+            raise RuntimeError(f"Incomplete vector batch ({written}/{len(items)}). Retry sync-vectors.")
+        return written
 
     total_upserted = 0
     # 1. Prioritize all distilled memories and session summaries before bulk turns.
@@ -187,7 +203,7 @@ def sync_pending_vectors(
         if not synced_mem_ids and not synced_sess_ids:
             break
         if vec_items:
-            total_upserted += vstore.upsert_items(vec_items)
+            total_upserted += write_batch(vec_items)
         store.mark_vectors_synced(
             memory_ids=synced_mem_ids,
             session_ids=synced_sess_ids,
@@ -196,7 +212,7 @@ def sync_pending_vectors(
     # 2. Embed recent conversational turns (optionally bounded on bulk historical imports).
     turns_processed = 0
     while True:
-        batch_limit = 300 if max_turns <= 0 else min(300, max_turns - turns_processed)
+        batch_limit = 100 if max_turns <= 0 else min(100, max_turns - turns_processed)
         if batch_limit <= 0:
             break
         turn_items: list[dict[str, Any]] = []
@@ -209,10 +225,7 @@ def sync_pending_vectors(
             text = str(turn["content"] or "")
             if len(text) < 40 or text.startswith("Tool actions on:"):
                 continue
-            chunks = chunk_text(text, max_chars=1000, overlap=150)
-            if len(chunks) > 4:
-                chunks = chunks[:2] + chunks[-2:]
-            for c_idx, chunk in enumerate(chunks):
+            for c_idx, chunk in enumerate(indexed_chunks(text)):
                 turn_items.append(
                     {
                         "id": f"turn:{cid}:{step_idx}:{c_idx}",
@@ -229,7 +242,7 @@ def sync_pending_vectors(
         if not synced_turn_pairs:
             break
         if turn_items:
-            total_upserted += vstore.upsert_items(turn_items)
+            total_upserted += write_batch(turn_items)
         store.mark_vectors_synced(turn_pairs=synced_turn_pairs)
 
     return total_upserted
@@ -273,7 +286,9 @@ def index_single_session(
     if not norm_ws and parsed.files_touched:
         norm_ws = _infer_workspace_from_files(parsed.files_touched)
 
-    if not parsed.turns and existing and existing["step_count"] >= parsed.step_count:
+    task_mtime = _task_mtime(transcript_path)
+    if (not parsed.turns and existing and existing["step_count"] >= parsed.step_count
+            and existing["task_mtime_ns"] == task_mtime and parsed.plan is None):
         return {"conversation_id": conversation_id, "updated": False, "new_turns": 0, "new_memories": 0}
 
     full_parsed = (
@@ -295,6 +310,8 @@ def index_single_session(
         eff_depth = 1
 
     brain_dir = infer_brain_dir(transcript_path)
+    task_plan = checklist(brain_dir) if brain_dir else full_parsed.plan
+    plan_at = _epoch_to_iso(task_mtime / 1e9) if task_mtime else full_parsed.plan_at
     summary_info = summarize_session(
         full_parsed.turns,
         full_parsed.files_touched,
@@ -302,6 +319,7 @@ def index_single_session(
         existing_title=title or full_parsed.title or (existing["title"] if existing else ""),
         existing_preview=preview,
         existing_open_tasks=full_parsed.open_tasks,
+        task_plan=task_plan,
     )
 
     inserted_turns = store.insert_turns(conversation_id, norm_ws, parsed.turns)
@@ -329,6 +347,9 @@ def index_single_session(
         parent_conversation_id=eff_parent,
         nesting_depth=eff_depth,
         open_tasks=summary_info.get("open_tasks", ""),
+        plan=task_plan,
+        plan_at=plan_at,
+        task_mtime_ns=task_mtime,
         transcript_size=file_size,
         transcript_mtime_ns=file_mtime_ns,
     )
@@ -340,6 +361,7 @@ def index_single_session(
             max_items=config.max_auto_memories_per_session,
             brain_dir=brain_dir,
             tool_commands=full_parsed.tool_commands,
+            workspace_path=norm_ws,
             llm_provider=config.llm_provider,
             llm_model=config.llm_model,
             llm_url=config.llm_url,
@@ -835,7 +857,11 @@ def import_all_surfaces(
                 max_turns=bulk_turn_cap,
             )
 
-        store.set_meta("last_import_at", utc_now_iso())
+        imported_at = utc_now_iso()
+        store.set_meta("last_import_at", imported_at)
+        if not limit and not surfaces and (sync_vectors or not config.enable_vectors):
+            key = f"workspace_import:{norm_filter}" if norm_filter else "full_import_at"
+            store.set_meta(key, imported_at)
 
     return {
         "sessions_indexed": sessions_indexed,

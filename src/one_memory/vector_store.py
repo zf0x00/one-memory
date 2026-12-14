@@ -296,7 +296,8 @@ class ZvecVectorStore:
             except Exception:
                 if read_only:
                     return None
-                shutil.rmtree(self.index_dir, ignore_errors=True)
+                # A transient open failure must never discard the user's index.
+                raise
 
         if read_only:
             return None
@@ -373,15 +374,15 @@ class ZvecVectorStore:
         self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
         self.manifest_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
-    def upsert_items(self, items: list[dict[str, Any]]) -> int:
+    def upsert_items(self, items: list[dict[str, Any]], *, require_existing: bool = False) -> int:
         """Embed and upsert memory/session/turn items into zvec under a write lock."""
         if not items or not self.available():
             return 0
         zvec = self._init_zvec_logging()
         texts = [str(item["text"]) for item in items]
         vectors = self.embedder.embed_documents(texts)
-        if not vectors:
-            return 0
+        if len(vectors) != len(items):
+            raise RuntimeError("Embedder returned an incomplete batch")
         dim = len(vectors[0])
         docs = [
             zvec.Doc(
@@ -401,10 +402,19 @@ class ZvecVectorStore:
         ]
 
         with self._write_lock():
+            # Repair must never trigger the normal model-change rebuild path.
+            if require_existing and (
+                self.needs_rebuild() or self._read_manifest().get("dim") != dim
+                or not any(self.index_dir.iterdir())
+            ):
+                raise RuntimeError("Index or embedding dimensions changed during repair")
             col = self._ensure_collection(zvec, dim, read_only=False)
             try:
                 for start in range(0, len(docs), 64):
-                    col.upsert(docs[start : start + 64])
+                    batch = docs[start : start + 64]
+                    statuses = col.upsert(batch)
+                    if len(statuses) != len(batch) or any(not status.ok() for status in statuses):
+                        raise RuntimeError("Vector write failed. The batch remains pending.")
                 col.flush()
             finally:
                 col.close()
@@ -511,6 +521,31 @@ class ZvecVectorStore:
                 }
             )
         return results
+
+    def count_missing(self, groups: dict[str, list[str]]) -> dict[str, int]:
+        return {kind: len(ids) for kind, ids in self.missing_ids(groups).items()}
+
+    def missing_ids(self, groups: dict[str, list[str]]) -> dict[str, list[str]]:
+        """Verify document IDs in bounded batches without loading embedding values."""
+        if not self.available() or self.needs_rebuild():
+            raise RuntimeError("A compatible vector index is required for verification")
+        zvec = self._init_zvec_logging()
+        with self._read_lock():
+            dim = int(self._read_manifest().get("dim", 0))
+            col = self._ensure_collection(zvec, dim, read_only=True)
+            if col is None:
+                raise RuntimeError("Cannot open the vector index for verification")
+            try:
+                missing = {}
+                for kind, ids in groups.items():
+                    missing[kind] = []
+                    for start in range(0, len(ids), 256):
+                        batch = ids[start:start + 256]
+                        docs = col.fetch(batch, include_vector=False, output_fields=["doc_kind"])
+                        missing[kind].extend(key for key in batch if key not in docs)
+                return missing
+            finally:
+                col.close()
 
     def status(self) -> dict[str, Any]:
         manifest = self._read_manifest()
