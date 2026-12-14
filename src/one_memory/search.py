@@ -5,11 +5,17 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-from .config import MemoryConfig, find_git_root, normalize_workspace_path
+from .config import MemoryConfig, find_git_root, normalize_workspace_path, workspace_family_match
 from .db import MemoryStore, recency_boost
+from .quality import file_match, tie_breakers, visible_memories
+from .transcript import indexed_chunks
 from .vector_store import ZvecVectorStore
 
 _RRF_K = 60.0
+# Memory relevance runs from 0 to 1. With semantic hits it mixes lexical evidence
+# (share of query words matched, scaled by BM25 relative to the best keyword hit)
+# with cosine similarity. Keyword-only search uses lexical evidence alone.
+_LEXICAL_WEIGHT = 0.3
 
 
 def hybrid_search(
@@ -28,6 +34,14 @@ def hybrid_search(
     norm_ws = normalize_workspace_path(workspace_path)
     repo_root = find_git_root(norm_ws) if norm_ws else ""
 
+    def in_workspace(row: Any) -> bool:
+        # The SQLite record is authoritative if old vector metadata is stale.
+        if scope == "global":
+            return False
+        if not norm_ws:
+            return scope != "workspace"
+        return bool(workspace_family_match(row["workspace_path"], norm_ws, row["repo_root"], repo_root))
+
     with MemoryStore(config.db_path) as store:
         fts_res = store.search(
             query,
@@ -40,7 +54,7 @@ def hybrid_search(
 
         vec_hits: list[dict[str, Any]] = []
         vector_used = False
-        if use_vectors and query.strip():
+        if use_vectors and query.strip() and (scope != "workspace" or norm_ws):
             vstore = vector_store or ZvecVectorStore(config)
             if vstore.available():
                 try:
@@ -51,6 +65,7 @@ def hybrid_search(
                         scope=scope,
                         category=category,
                         topk=max(limit * 2, 12),
+                        score_ids=[item["id"] for item in fts_res["memories"]],
                     )
                     vector_used = True
                 except Exception:
@@ -81,9 +96,18 @@ def hybrid_search(
         vec_mem_rank = 0
         vec_sess_rank = 0
         vec_turn_rank = 0
+        # Keyword hits outside the top vector results come back scored_only, with their
+        # exact similarity. It is kept apart from vector_similarity, which the prompt
+        # hook's relevance gate reads, so it affects ordering only. A keyword hit still
+        # missing has no vector yet; it is no more similar than the lowest ranked result.
+        vec_floor = min((float(hit["similarity"]) for hit in vec_hits if not hit.get("scored_only")), default=0.0)
         for hit in vec_hits:
             kind = hit["doc_kind"]
             sim = float(hit["similarity"])
+            if hit.get("scored_only"):
+                if kind == "memory" and hit["id"] in mem_map:
+                    mem_map[hit["id"]]["scored_similarity"] = sim
+                continue
             if sim < 0.2:
                 continue
             if kind == "memory":
@@ -94,15 +118,16 @@ def hybrid_search(
                     ).fetchone()
                     if not row:
                         continue
+                    if category and row["category"] != category:
+                        continue
+                    if row["scope"] == "workspace" and not in_workspace(row):
+                        continue
+                    if row["scope"] == "global" and scope == "workspace":
+                        continue
                     mem_map[mid] = store._memory_row_to_dict(row)
                 vec_mem_rank += 1
-                recency = recency_boost(mem_map[mid].get("updated_at", ""), config.recency_half_life_days)
-                mem_scores[mid] = (
-                    mem_scores.get(mid, 0.0)
-                    + (1.0 / (_RRF_K + vec_mem_rank))
-                    + (sim * 0.01)
-                    + (recency * 0.005)
-                )
+                # Fused ranks feed only rrf_score, which recall hooks use as a relevance gate.
+                mem_scores[mid] = mem_scores.get(mid, 0.0) + (1.0 / (_RRF_K + vec_mem_rank)) + (sim * 0.01)
                 mem_map[mid]["vector_similarity"] = sim
             elif kind == "session":
                 cid = hit["source_id"]
@@ -110,7 +135,7 @@ def hybrid_search(
                     continue
                 if cid not in sess_map:
                     sess = store.get_session(cid)
-                    if not sess:
+                    if not sess or not in_workspace(sess):
                         continue
                     sess_map[cid] = sess
                 vec_sess_rank += 1
@@ -130,10 +155,10 @@ def hybrid_search(
                 )
                 sess_map[cid]["vector_similarity"] = sim
             elif kind == "turn":
-                parts = hit["id"].split(":")
-                if len(parts) < 3:
+                parts = hit["id"].removeprefix("turn:").rsplit(":", 2)
+                if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit():
                     continue
-                cid, step_str = parts[1], parts[2]
+                cid, step_str, chunk_str = parts
                 if exclude_conversation_id and cid == exclude_conversation_id:
                     continue
                 tid = f"{cid}:{step_str}"
@@ -144,7 +169,10 @@ def hybrid_search(
                         "WHERE t.conversation_id = ? AND t.step_index = ?",
                         (cid, int(step_str)),
                     ).fetchone()
-                    if not row:
+                    if not row or not in_workspace(row):
+                        continue
+                    chunks = indexed_chunks(row["content"])
+                    if int(chunk_str) >= len(chunks):
                         continue
                     turn_map[tid] = {
                         "conversation_id": row["conversation_id"],
@@ -152,7 +180,7 @@ def hybrid_search(
                         "step_index": int(row["step_index"]),
                         "role": row["role"],
                         "workspace_path": row["workspace_path"],
-                        "snippet": row["content"][:500],
+                        "snippet": chunks[int(chunk_str)][:500],
                         "files": json.loads(row["files_json"] or "[]"),
                         "created_at": row["created_at"],
                     }
@@ -167,7 +195,34 @@ def hybrid_search(
                     )
                     turn_map[tid]["vector_similarity"] = sim
 
-    memories = sorted(mem_map.values(), key=lambda x: mem_scores.get(x["id"], 0.0), reverse=True)[:limit]
+    # Reciprocal ranks discard how much better one match is than the next: neighbouring
+    # places differ by about 0.00026 whatever the gap in BM25 or similarity. Memories are
+    # therefore ordered by relevance on a 0..1 scale, and standing preferences (feedback,
+    # source, category, project, recency) are added once, bounded by quality.TIE_BAND.
+    max_bm25 = max((item.get("bm25", 0.0) for item in mem_map.values() if "score" in item), default=0.0)
+    semantic = any("vector_similarity" in item or "scored_similarity" in item for item in mem_map.values())
+    for mid, item in mem_map.items():
+        lexical = 0.0
+        if "score" in item:
+            strength = item.get("bm25", 0.0) / max_bm25 if max_bm25 > 0 else 1.0
+            lexical = item.get("coverage", 1.0 if item.get("all_terms_matched") else 0.0) * strength
+        if semantic:
+            relevance = {"lexical": _LEXICAL_WEIGHT * lexical,
+                         "semantic": (1 - _LEXICAL_WEIGHT) * item.get(
+                             "vector_similarity", item.get("scored_similarity", vec_floor))}
+        else:
+            relevance = {"lexical": lexical}
+        factors = {key: round(value, 6) for key, value in relevance.items()}
+        factors["file"] = file_match(item, query)
+        factors.update(tie_breakers(
+            item,
+            in_project=bool(norm_ws) and item["workspace_path"] == norm_ws,
+            recency=recency_boost(item.get("updated_at", ""), config.recency_half_life_days),
+        ))
+        item["ranking"] = factors
+        item["rank_score"] = round(sum(factors.values()), 6)
+    ranked = sorted(mem_map.values(), key=lambda x: x["rank_score"], reverse=True)
+    memories = visible_memories(ranked)[:limit]
     for item in memories:
         item["rrf_score"] = round(mem_scores.get(item["id"], 0.0), 5)
 

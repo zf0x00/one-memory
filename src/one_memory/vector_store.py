@@ -49,6 +49,11 @@ def _sql_quote(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
+def _cosine(a: list[float], b: list[float]) -> float:
+    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return sum(x * y for x, y in zip(a, b)) / norm if norm else 0.0
+
+
 def _truncate_and_normalize(vec: Any, target_dim: int = 0) -> list[float]:
     raw = [float(x) for x in vec]
     if target_dim > 0 and target_dim < len(raw):
@@ -296,7 +301,8 @@ class ZvecVectorStore:
             except Exception:
                 if read_only:
                     return None
-                shutil.rmtree(self.index_dir, ignore_errors=True)
+                # A transient open failure must never discard the user's index.
+                raise
 
         if read_only:
             return None
@@ -373,15 +379,15 @@ class ZvecVectorStore:
         self.manifest_path.parent.mkdir(parents=True, exist_ok=True)
         self.manifest_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
-    def upsert_items(self, items: list[dict[str, Any]]) -> int:
+    def upsert_items(self, items: list[dict[str, Any]], *, require_existing: bool = False) -> int:
         """Embed and upsert memory/session/turn items into zvec under a write lock."""
         if not items or not self.available():
             return 0
         zvec = self._init_zvec_logging()
         texts = [str(item["text"]) for item in items]
         vectors = self.embedder.embed_documents(texts)
-        if not vectors:
-            return 0
+        if len(vectors) != len(items):
+            raise RuntimeError("Embedder returned an incomplete batch")
         dim = len(vectors[0])
         docs = [
             zvec.Doc(
@@ -401,10 +407,19 @@ class ZvecVectorStore:
         ]
 
         with self._write_lock():
+            # Repair must never trigger the normal model-change rebuild path.
+            if require_existing and (
+                self.needs_rebuild() or self._read_manifest().get("dim") != dim
+                or not any(self.index_dir.iterdir())
+            ):
+                raise RuntimeError("Index or embedding dimensions changed during repair")
             col = self._ensure_collection(zvec, dim, read_only=False)
             try:
                 for start in range(0, len(docs), 64):
-                    col.upsert(docs[start : start + 64])
+                    batch = docs[start : start + 64]
+                    statuses = col.upsert(batch)
+                    if len(statuses) != len(batch) or any(not status.ok() for status in statuses):
+                        raise RuntimeError("Vector write failed. The batch remains pending.")
                 col.flush()
             finally:
                 col.close()
@@ -439,8 +454,14 @@ class ZvecVectorStore:
         doc_kind: str = "",
         category: str = "",
         topk: int = 12,
+        score_ids: Optional[list[str]] = None,
     ) -> list[dict[str, Any]]:
-        """Query zvec using cosine similarity and exact + subfolder + repo metadata filters."""
+        """Query zvec using cosine similarity and exact + subfolder + repo metadata filters.
+
+        score_ids names documents, such as keyword hits, whose similarity is wanted even
+        outside the top results. They are returned after the ranked hits, marked
+        scored_only, without applying the filters.
+        """
         if not query.strip() or not self.available() or not self.index_dir.exists():
             return []
         manifest = self._read_manifest()
@@ -491,6 +512,9 @@ class ZvecVectorStore:
                     topk=topk,
                     filter=filter_expr,
                 )
+                ranked_ids = {str(hit.id) for hit in hits}
+                wanted = [key for key in dict.fromkeys(score_ids or []) if key not in ranked_ids]
+                extra = col.fetch(wanted, include_vector=True) if wanted else {}
             finally:
                 col.close()
 
@@ -510,7 +534,49 @@ class ZvecVectorStore:
                     "source_id": fields.get("source_id", ""),
                 }
             )
+        for key, doc in extra.items():
+            vec = doc.vector("embedding")
+            if not vec or len(vec) != dim:
+                continue
+            fields = dict(getattr(doc, "fields", {}) or {})
+            results.append(
+                {
+                    "id": str(key),
+                    "similarity": round(max(0.0, _cosine(qvec, vec)), 4),
+                    "doc_kind": fields.get("doc_kind", ""),
+                    "scope": fields.get("scope", ""),
+                    "workspace_path": fields.get("workspace_path", ""),
+                    "category": fields.get("category", ""),
+                    "source_id": fields.get("source_id", ""),
+                    "scored_only": True,
+                }
+            )
         return results
+
+    def count_missing(self, groups: dict[str, list[str]]) -> dict[str, int]:
+        return {kind: len(ids) for kind, ids in self.missing_ids(groups).items()}
+
+    def missing_ids(self, groups: dict[str, list[str]]) -> dict[str, list[str]]:
+        """Verify document IDs in bounded batches without loading embedding values."""
+        if not self.available() or self.needs_rebuild():
+            raise RuntimeError("A compatible vector index is required for verification")
+        zvec = self._init_zvec_logging()
+        with self._read_lock():
+            dim = int(self._read_manifest().get("dim", 0))
+            col = self._ensure_collection(zvec, dim, read_only=True)
+            if col is None:
+                raise RuntimeError("Cannot open the vector index for verification")
+            try:
+                missing = {}
+                for kind, ids in groups.items():
+                    missing[kind] = []
+                    for start in range(0, len(ids), 256):
+                        batch = ids[start:start + 256]
+                        docs = col.fetch(batch, include_vector=False, output_fields=["doc_kind"])
+                        missing[kind].extend(key for key in batch if key not in docs)
+                return missing
+            finally:
+                col.close()
 
     def status(self) -> dict[str, Any]:
         manifest = self._read_manifest()

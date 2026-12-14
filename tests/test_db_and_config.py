@@ -300,7 +300,7 @@ def test_clean_extracted_path_and_schema_v3_migration(tmp_path: Path) -> None:
     conn.close()
 
     with MemoryStore(db_path) as store:
-        assert store.get_meta("schema_version") == "3"
+        assert store.get_meta("schema_version") == "5"
         sess = store.get_session("c-dirty")
         assert sess["files_touched"] == ["a.ts", "app/(dash)/page.tsx"]
         turns = store.get_session_turns("c-dirty")

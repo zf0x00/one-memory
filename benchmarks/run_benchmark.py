@@ -28,6 +28,7 @@ from one_memory.db import MemoryStore
 from one_memory.hooks import _query_warm_recall_socket
 from one_memory.importer import import_all_surfaces
 from one_memory.mcp_server import MCP_MAX_RESPONSE_CHARS, MemoryMCPServer, RecallSocketServer
+from one_memory.search import hybrid_search
 from one_memory.vector_store import ZvecVectorStore
 
 HOOK_SH = REPO_ROOT / "plugin" / "scripts" / "hook.sh"
@@ -193,31 +194,6 @@ def _score_mode(bucket: dict[str, Any], ranked_keys: list[str], expected: str, k
         bucket["mrr"] += 1.0 / (ranked_keys.index(expected) + 1)
 
 
-def _run_warm_hybrid(
-    store: MemoryStore, vstore: ZvecVectorStore, query: str, ws: str, limit: int
-) -> list[dict[str, Any]]:
-    fts_hits = store.search(query, workspace_path=ws, scope="all", limit=10)["memories"]
-    vec_hits = vstore.search(query, workspace_path=ws, scope="all", topk=10)
-    scores: dict[str, float] = {}
-    items: dict[str, dict[str, Any]] = {}
-    for rank, m in enumerate(fts_hits, start=1):
-        items[m["id"]] = m
-        scores[m["id"]] = scores.get(m["id"], 0.0) + 1.0 / (60.0 + rank)
-    vrank = 0
-    for hit in vec_hits:
-        if hit["similarity"] < 0.2:
-            continue
-        vrank += 1
-        mid = hit["id"]
-        if mid not in items:
-            row = store.conn.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
-            if not row:
-                continue
-            items[mid] = store._memory_row_to_dict(row)
-        scores[mid] = scores.get(mid, 0.0) + 1.0 / (60.0 + vrank) + (hit["similarity"] * 0.01)
-    return sorted(items.values(), key=lambda x: scores[x["id"]], reverse=True)[:limit]
-
-
 def benchmark_quality_and_search(real_cfg: MemoryConfig) -> dict[str, Any]:
     """Compare FTS5-only, Zvec-only, and Hybrid RRF across exact & paraphrase queries."""
     with tempfile.TemporaryDirectory() as td:
@@ -258,7 +234,9 @@ def benchmark_quality_and_search(real_cfg: MemoryConfig) -> dict[str, Any]:
                 _score_mode(metrics["zvec"], [id_to_key.get(h["id"], "") for h in vec_res], expected, q["kind"])
 
                 t0 = time.perf_counter()
-                hyb_res = _run_warm_hybrid(store, vstore, q_text, str(ws_main), limit=5)
+                hyb_res = hybrid_search(
+                    cfg, q_text, workspace_path=str(ws_main), scope="all", limit=5, vector_store=vstore
+                )["memories"]
                 metrics["hybrid"]["lat_ms"].append((time.perf_counter() - t0) * 1000.0)
                 _score_mode(metrics["hybrid"], [id_to_key.get(m["id"], "") for m in hyb_res], expected, q["kind"])
 

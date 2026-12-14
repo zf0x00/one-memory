@@ -17,8 +17,9 @@ from .config import (
     normalize_workspace_path,
     workspace_family_match,
 )
+from .quality import priority, visible_memories
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 VALID_CATEGORIES = (
     "fact",
     "decision",
@@ -118,15 +119,26 @@ def build_fts_query(raw_query: str, joiner: str = "AND") -> str:
     return op.join(unique)
 
 
-def _workspace_sql_filter(norm_ws: str, repo_root: str) -> tuple[str, list[Any]]:
+def _matched_excerpt(content: str, marked: str) -> str:
+    """Keep the first highlighted term inside the hook's 220-character preview."""
+    if len(content) <= 220:
+        return content
+    first = marked.find("\x01")
+    if first < 0:
+        return content[:500]
+    clean = marked.replace("\x01", "")
+    return ("…" + clean[first - 75:] if first > 100 else clean)[:500]
+
+
+def _workspace_sql_filter(norm_ws: str, repo_root: str, prefix: str = "") -> tuple[str, list[Any]]:
     """Build a parameterized SQL WHERE clause matching exact, subfolder, or shared git repo."""
     if not norm_ws:
         return "1=1", []
     like_prefix = norm_ws.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"
-    parts = ["workspace_path = ?", "workspace_path LIKE ? ESCAPE '\\'"]
+    parts = [f"{prefix}workspace_path = ?", f"{prefix}workspace_path LIKE ? ESCAPE '\\'"]
     params: list[Any] = [norm_ws, like_prefix]
     if repo_root:
-        parts.extend(["workspace_path = ?", "repo_root = ?"])
+        parts.extend([f"{prefix}workspace_path = ?", f"{prefix}repo_root = ?"])
         params.extend([repo_root, repo_root])
     return "(" + " OR ".join(parts) + ")", params
 
@@ -183,6 +195,13 @@ class MemoryStore:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 last_accessed_at TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS observations (
+                memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                app TEXT NOT NULL, conversation TEXT NOT NULL, source TEXT NOT NULL,
+                observed_at TEXT NOT NULL,
+                PRIMARY KEY(memory_id, app, conversation, source)
             );
 
             CREATE INDEX IF NOT EXISTS idx_memories_scope_ws_status
@@ -263,6 +282,17 @@ class MemoryStore:
                 prefix = '1 2 3'
             );
 
+            CREATE TABLE IF NOT EXISTS task_updates (
+                id TEXT PRIMARY KEY,
+                project TEXT NOT NULL,
+                text TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending','in_progress','completed')),
+                source_app TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_task_project ON task_updates(project, updated_at DESC);
+
             CREATE TABLE IF NOT EXISTS hook_state (
                 conversation_id TEXT PRIMARY KEY,
                 session_started_at TEXT NOT NULL DEFAULT '',
@@ -272,10 +302,15 @@ class MemoryStore:
             );
             """
         )
+        self._ensure_column("memories", "feedback", "TEXT NOT NULL DEFAULT ''")
+        self._ensure_column("memories", "separate", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column("memories", "vector_synced", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column("memories", "source_app", "TEXT NOT NULL DEFAULT 'antigravity'")
         self._ensure_column("sessions", "parent_conversation_id", "TEXT NOT NULL DEFAULT ''")
         self._ensure_column("sessions", "nesting_depth", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column("sessions", "plan_json", "TEXT NOT NULL DEFAULT ''")
+        self._ensure_column("sessions", "plan_at", "TEXT NOT NULL DEFAULT ''")
+        self._ensure_column("sessions", "task_mtime_ns", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column("sessions", "open_tasks", "TEXT NOT NULL DEFAULT ''")
         self._ensure_column("sessions", "transcript_size", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column("sessions", "transcript_mtime_ns", "INTEGER NOT NULL DEFAULT 0")
@@ -296,11 +331,17 @@ class MemoryStore:
                 "INSERT INTO meta(key, value) VALUES('worktree_roots_migrated', '1') "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
             )
-        self.conn.execute(
-            "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (str(SCHEMA_VERSION),),
-        )
+        if prev_version < 5:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO observations SELECT id, source_app, source_conversation_id, "
+                "source_type, created_at FROM memories WHERE status != 'deleted'"
+            )
+        if prev_version < SCHEMA_VERSION:
+            self.conn.execute(
+                "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(SCHEMA_VERSION),),
+            )
         self.conn.commit()
 
     def _migrate_worktree_repo_roots(self) -> None:
@@ -403,11 +444,20 @@ class MemoryStore:
             for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()
         }
         if column not in cols:
-            self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+            try:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+            except sqlite3.OperationalError:
+                # Concurrent harnesses can upgrade the same database on startup.
+                if column not in {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}:
+                    raise
 
     def get_meta(self, key: str, default: str = "") -> str:
         row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return str(row["value"]) if row else default
+
+    def last_workspace_import(self, workspace_path: str) -> str:
+        """An import of a different project cannot satisfy this project's refresh."""
+        return max(self.get_meta("full_import_at"), self.get_meta(f"workspace_import:{workspace_path}"))
 
     def set_meta(self, key: str, value: str) -> None:
         self.conn.execute(
@@ -458,72 +508,80 @@ class MemoryStore:
         digest = content_hash(norm_scope, norm_ws, cleaned)
         now = updated_at or utc_now_iso()
 
-        existing = self.conn.execute(
-            "SELECT * FROM memories WHERE content_hash = ? AND status = 'active' LIMIT 1",
-            (digest,),
-        ).fetchone()
-        if existing:
-            merged_tags = sorted(set(json.loads(existing["tags_json"] or "[]")) | set(tag_list))
-            new_conf = max(float(existing["confidence"]), float(confidence))
+        # Serialize the active-row check and replacement so concurrent clients
+        # cannot fork one decision into two active successors.
+        with self.conn:
+            if not self.conn.in_transaction:
+                self.conn.execute("BEGIN IMMEDIATE")
+            if replaces_id:
+                prior = self.conn.execute(
+                    "SELECT * FROM memories WHERE id = ? AND status = 'active'", (replaces_id,)
+                ).fetchone()
+                if not prior or prior["scope"] != norm_scope or (
+                    prior["workspace_path"] != norm_ws and not (repo_root and repo_root == prior["repo_root"])
+                ):
+                    raise ValueError("Replacement requires an active memory in this project and scope")
+                if prior["category"] == "decision" and norm_cat == "fact":
+                    norm_cat = "decision"
+
+            existing = self.conn.execute(
+                "SELECT * FROM memories WHERE content_hash = ? AND status = 'active' LIMIT 1",
+                (digest,),
+            ).fetchone()
+            if not existing and source_type == "auto_stop":
+                old = self.conn.execute(
+                    "SELECT * FROM memories WHERE content_hash = ? AND status = 'superseded' "
+                    "AND category = 'decision' LIMIT 1", (digest,),
+                ).fetchone()
+                if old:
+                    return {**self._memory_row_to_dict(old), "deduplicated": True}
+
+            if existing:
+                mem_id = existing["id"]
+                tag_list = sorted(set(json.loads(existing["tags_json"] or "[]")) | set(tag_list))
+                promote = source_type == "explicit" and existing["source_type"] != "explicit"
+                if norm_cat != "decision" or source_type != "explicit":
+                    norm_cat = existing["category"]
+                self.conn.execute(
+                    "UPDATE memories SET tags_json = ?, confidence = ?, updated_at = ?, "
+                    "source_type = ?, source_app = ?, source_conversation_id = ?, "
+                    "vector_synced = CASE WHEN category != ? THEN 0 ELSE vector_synced END, category = ? "
+                    "WHERE id = ?",
+                    (json.dumps(tag_list), max(float(existing["confidence"]), float(confidence)), now,
+                     source_type if promote else existing["source_type"],
+                     norm_app if promote else existing["source_app"],
+                     source_conversation_id if promote else existing["source_conversation_id"],
+                     norm_cat, norm_cat, mem_id),
+                )
+                cleaned = existing["content"]
+            else:
+                mem_id = f"mem_{uuid.uuid4().hex[:12]}"
+                self.conn.execute(
+                    """
+                    INSERT INTO memories(
+                        id, scope, workspace_path, repo_root, category, content, content_hash,
+                        source_conversation_id, source_type, source_app, tags_json, confidence,
+                        created_at, updated_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (mem_id, norm_scope, norm_ws, repo_root, norm_cat, cleaned, digest,
+                     source_conversation_id, source_type, norm_app, json.dumps(tag_list),
+                     float(confidence), now, now),
+                )
             self.conn.execute(
-                "UPDATE memories SET tags_json = ?, confidence = ?, updated_at = ?, vector_synced = 0 WHERE id = ?",
-                (json.dumps(merged_tags), new_conf, now, existing["id"]),
+                "INSERT OR IGNORE INTO observations VALUES(?,?,?,?,?)",
+                (mem_id, norm_app, source_conversation_id, source_type, now),
             )
-            self._sync_memory_fts(
-                existing["id"],
-                existing["workspace_path"],
-                existing["category"],
-                existing["content"],
-                merged_tags,
-                True,
-            )
-            self.conn.commit()
-            row = self.conn.execute("SELECT * FROM memories WHERE id = ?", (existing["id"],)).fetchone()
-            result = self._memory_row_to_dict(row)
-            result["deduplicated"] = True
-            return result
-
-        mem_id = f"mem_{uuid.uuid4().hex[:12]}"
-        self.conn.execute(
-            """
-            INSERT INTO memories(
-                id, scope, workspace_path, repo_root, category, content, content_hash,
-                source_conversation_id, source_type, source_app, tags_json, confidence, status,
-                superseded_by, access_count, created_at, updated_at, last_accessed_at
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', 0, ?, ?, '')
-            """,
-            (
-                mem_id,
-                norm_scope,
-                norm_ws,
-                repo_root,
-                norm_cat,
-                cleaned,
-                digest,
-                source_conversation_id,
-                source_type,
-                norm_app,
-                json.dumps(tag_list),
-                float(confidence),
-                now,
-                now,
-            ),
-        )
-        self._sync_memory_fts(mem_id, norm_ws, norm_cat, cleaned, tag_list, True)
-
-        if replaces_id:
-            self.conn.execute(
-                "UPDATE memories SET status = 'superseded', superseded_by = ?, updated_at = ? "
-                "WHERE id = ? AND status = 'active'",
-                (mem_id, now, replaces_id),
-            )
-            self.conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (replaces_id,))
-
-        self.conn.commit()
-        row = self.conn.execute("SELECT * FROM memories WHERE id = ?", (mem_id,)).fetchone()
-        result = self._memory_row_to_dict(row)
-        result["deduplicated"] = False
-        return result
+            self._sync_memory_fts(mem_id, norm_ws, norm_cat, cleaned, tag_list, True)
+            if replaces_id and replaces_id != mem_id:
+                self.conn.execute(
+                    "UPDATE memories SET status = 'superseded', superseded_by = ?, updated_at = ? "
+                    "WHERE id = ? AND status = 'active'",
+                    (mem_id, now, replaces_id),
+                )
+                self.conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (replaces_id,))
+            row = self.conn.execute("SELECT * FROM memories WHERE id = ?", (mem_id,)).fetchone()
+            return {**self._memory_row_to_dict(row), "deduplicated": existing is not None}
 
     def forget_memory(self, memory_id: str, reason: str = "") -> dict[str, Any]:
         """Soft-delete an active memory and remove it from FTS search."""
@@ -551,7 +609,7 @@ class MemoryStore:
         """List active memories filtered by workspace/global scope and ordered by relevance."""
         norm_ws = normalize_workspace_path(workspace_path)
         repo_root = find_git_root(norm_ws) if norm_ws else ""
-        clauses = ["status = 'active'"]
+        clauses = ["status = 'active'", "feedback != 'incorrect'"]
         params: list[Any] = []
         if category:
             clauses.append("category = ?")
@@ -590,10 +648,10 @@ class MemoryStore:
                 continue
             if norm_ws and item["scope"] == "workspace" and ws_rank == 0:
                 continue
-            scored.append((ws_rank, item["confidence"], item["updated_at"], item))
+            scored.append((ws_rank, item["confidence"] + 50 * sum(priority(item).values()), item["updated_at"], item))
 
         scored.sort(key=lambda entry: (entry[0], entry[1], entry[2]), reverse=True)
-        return [entry[3] for entry in scored[:limit]]
+        return visible_memories(entry[3] for entry in scored)[:limit]
 
     def upsert_session(
         self,
@@ -614,6 +672,9 @@ class MemoryStore:
         parent_conversation_id: str = "",
         nesting_depth: int = 0,
         open_tasks: str = "",
+        plan: list[dict[str, str]] | None = None,
+        plan_at: str = "",
+        task_mtime_ns: int = 0,
         transcript_size: int = 0,
         transcript_mtime_ns: int = 0,
     ) -> None:
@@ -630,8 +691,8 @@ class MemoryStore:
                 conversation_id, source_app, workspace_path, repo_root, title,
                 summary, user_goal, key_outcomes, files_touched_json, transcript_path,
                 step_count, last_indexed_step, parent_conversation_id, nesting_depth,
-                open_tasks, transcript_size, transcript_mtime_ns, vector_synced, last_modified_at, created_at
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                open_tasks, plan_json, plan_at, task_mtime_ns, transcript_size, transcript_mtime_ns, vector_synced, last_modified_at, created_at
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             ON CONFLICT(conversation_id) DO UPDATE SET
                 source_app = excluded.source_app,
                 workspace_path = CASE WHEN excluded.workspace_path != '' THEN excluded.workspace_path ELSE sessions.workspace_path END,
@@ -647,6 +708,9 @@ class MemoryStore:
                 parent_conversation_id = CASE WHEN excluded.parent_conversation_id != '' THEN excluded.parent_conversation_id ELSE sessions.parent_conversation_id END,
                 nesting_depth = MAX(sessions.nesting_depth, excluded.nesting_depth),
                 open_tasks = excluded.open_tasks,
+                plan_json = excluded.plan_json,
+                plan_at = excluded.plan_at,
+                task_mtime_ns = excluded.task_mtime_ns,
                 transcript_size = CASE WHEN excluded.transcript_size > 0 THEN excluded.transcript_size ELSE sessions.transcript_size END,
                 transcript_mtime_ns = CASE WHEN excluded.transcript_mtime_ns > 0 THEN excluded.transcript_mtime_ns ELSE sessions.transcript_mtime_ns END,
                 vector_synced = CASE WHEN excluded.summary != sessions.summary OR excluded.last_indexed_step > sessions.last_indexed_step THEN 0 ELSE sessions.vector_synced END,
@@ -669,6 +733,9 @@ class MemoryStore:
                 parent_conversation_id,
                 int(nesting_depth),
                 open_tasks,
+                json.dumps(plan, ensure_ascii=False) if plan is not None else "",
+                plan_at,
+                task_mtime_ns,
                 int(transcript_size),
                 int(transcript_mtime_ns),
                 last_modified_at,
@@ -840,6 +907,8 @@ class MemoryStore:
         """Search distilled memories, session summaries, and indexed turns with BM25."""
         norm_ws = normalize_workspace_path(workspace_path)
         repo_root = find_git_root(norm_ws) if norm_ws else ""
+        if scope == "workspace" and not norm_ws:
+            return {"memories": [], "sessions": [], "turns": []}
         fts_and = build_fts_query(query, "AND")
         fts_or = build_fts_query(query, "OR")
         if not fts_or:
@@ -847,7 +916,7 @@ class MemoryStore:
                 "memories": self.list_memories(
                     workspace_path=norm_ws, scope=scope, category=category, limit=limit
                 ),
-                "sessions": self.list_recent_sessions(
+                "sessions": [] if scope == "global" else self.list_recent_sessions(
                     workspace_path=norm_ws,
                     exclude_conversation_id=exclude_conversation_id,
                     limit=min(limit, 5),
@@ -870,21 +939,46 @@ class MemoryStore:
         hits: list[sqlite3.Row] = []
         if fts_and:
             try:
-                hits = self.conn.execute(sql, (fts_and, *extra_params)).fetchall()
+                hits = self.conn.execute(sql, (1, fts_and, *extra_params)).fetchall()
             except sqlite3.OperationalError:
                 hits = []
         if len(hits) < 3 and fts_or and fts_or != fts_and:
             try:
-                or_hits = self.conn.execute(sql, (fts_or, *extra_params)).fetchall()
-                seen_keys = {tuple(r) for r in hits}
+                or_hits = self.conn.execute(sql, (0, fts_or, *extra_params)).fetchall()
+                seen_keys = {r[0] for r in hits}
                 for row in or_hits:
-                    key = tuple(row)
+                    key = row[0]
                     if key not in seen_keys:
                         seen_keys.add(key)
                         hits.append(row)
             except sqlite3.OperationalError:
                 pass
         return hits
+
+    def _add_term_coverage(self, items: list[dict[str, Any]], fts_and: str) -> None:
+        """Record the share of query words each memory contains, using the FTS tokenizer.
+
+        BM25 gives every word almost no weight when it appears in more than half of all
+        memories, so coverage is what still separates a full match from a partial one.
+        """
+        terms = fts_and.split(" AND ") if fts_and else []
+        if not items or not terms:
+            return
+        ids = [item["id"] for item in items]
+        marks = ",".join("?" * len(ids))
+        found = {mid: 0 for mid in ids}
+        for term in terms:
+            try:
+                rows = self.conn.execute(
+                    f"SELECT memory_id FROM memories_fts WHERE memories_fts MATCH ? AND memory_id IN ({marks})",
+                    (term, *ids),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                continue
+            for row in rows:
+                found[row[0]] += 1
+        for item in items:
+            item["coverage"] = round(min(1.0, found[item["id"]] / len(terms)), 4)
 
     def _search_memories_fts(
         self,
@@ -896,13 +990,25 @@ class MemoryStore:
         category: str,
         limit: int,
     ) -> list[dict[str, Any]]:
+        filters = ["m.status = 'active'", "m.feedback != 'incorrect'"]
+        params = []
+        if category:
+            filters.append("m.category = ?")
+            params.append(category)
+        if scope in VALID_SCOPES:
+            filters.append("m.scope = ?")
+            params.append(scope)
+        if norm_ws and scope != "global":
+            ws_sql, ws_params = _workspace_sql_filter(norm_ws, repo_root, "m.")
+            filters.append(f"(m.scope = 'global' OR {ws_sql})")
+            params.extend(ws_params)
         sql = (
-            "SELECT m.*, bm25(memories_fts) AS rank "
+            "SELECT m.*, ? AS all_terms_matched, bm25(memories_fts) AS rank "
             "FROM memories_fts JOIN memories m ON m.id = memories_fts.memory_id "
-            "WHERE memories_fts MATCH ? AND m.status = 'active' "
+            f"WHERE memories_fts MATCH ? AND {' AND '.join(filters)} "
             "ORDER BY rank LIMIT 60"
         )
-        rows = self._run_fts_with_fallback(sql, fts_and, fts_or, ())
+        rows = self._run_fts_with_fallback(sql, fts_and, fts_or, tuple(params))
         ranked: list[tuple[float, dict[str, Any]]] = []
         for row in rows:
             item = self._memory_row_to_dict(row)
@@ -922,17 +1028,20 @@ class MemoryStore:
                 ws_boost = float(match_str) * 2.0
             elif norm_ws:
                 ws_boost = 0.5
-            score = (
-                (-float(row["rank"]))
-                + ws_boost
-                + float(item["confidence"])
-                + recency_boost(item["updated_at"])
-            )
+            # Retrieval measures the match only. Standing preferences such as category,
+            # source and recency are applied once, by hybrid_search, as tie-breakers.
+            bm25 = max(0.0, -float(row["rank"]))
+            score = bm25 + ws_boost + float(item["confidence"])
+            item["all_terms_matched"] = bool(row["all_terms_matched"])
+            # Unrounded: FTS5 floors the weight of a word found in most memories at 1e-6,
+            # and the ratio between memories still carries its length normalization.
+            item["bm25"] = bm25
             item["score"] = round(score, 3)
             ranked.append((score, item))
 
         ranked.sort(key=lambda pair: pair[0], reverse=True)
-        top = [pair[1] for pair in ranked[:limit]]
+        top = visible_memories(pair[1] for pair in ranked)[:limit]
+        self._add_term_coverage(top, fts_and)
         if top:
             now = utc_now_iso()
             self.conn.executemany(
@@ -954,13 +1063,14 @@ class MemoryStore:
     ) -> list[dict[str, Any]]:
         if scope == "global":
             return []
+        ws_sql, params = _workspace_sql_filter(norm_ws, repo_root, "s.")
         sql = (
-            "SELECT s.*, bm25(sessions_fts) AS rank "
+            "SELECT s.*, ? AS all_terms_matched, bm25(sessions_fts) AS rank "
             "FROM sessions_fts JOIN sessions s ON s.conversation_id = sessions_fts.conversation_id "
-            "WHERE sessions_fts MATCH ? AND s.conversation_id != ? "
+            f"WHERE sessions_fts MATCH ? AND s.conversation_id != ? AND {ws_sql} "
             "ORDER BY rank LIMIT 60"
         )
-        rows = self._run_fts_with_fallback(sql, fts_and, fts_or, (exclude_conversation_id or "",))
+        rows = self._run_fts_with_fallback(sql, fts_and, fts_or, (exclude_conversation_id or "", *params))
         ranked: list[tuple[float, dict[str, Any]]] = []
         for row in rows:
             item = self._session_row_to_dict(row)
@@ -979,6 +1089,7 @@ class MemoryStore:
                 + recency_boost(item["last_modified_at"])
                 + sub_penalty
             )
+            item["all_terms_matched"] = bool(row["all_terms_matched"])
             item["score"] = round(score, 3)
             ranked.append((score, item))
         ranked.sort(key=lambda pair: pair[0], reverse=True)
@@ -996,15 +1107,17 @@ class MemoryStore:
     ) -> list[dict[str, Any]]:
         if scope == "global":
             return []
+        ws_sql, params = _workspace_sql_filter(norm_ws, repo_root, "t.")
         sql = (
-            "SELECT t.*, s.title AS session_title, bm25(turns_fts) AS rank "
+            "SELECT t.*, s.title AS session_title, ? AS all_terms_matched, bm25(turns_fts) AS rank, "
+            "snippet(turns_fts, 4, char(1), '', '…', 32) AS matched_text "
             "FROM turns_fts "
             "JOIN turns t ON t.id = turns_fts.turn_id "
             "LEFT JOIN sessions s ON s.conversation_id = t.conversation_id "
-            "WHERE turns_fts MATCH ? AND t.conversation_id != ? "
+            f"WHERE turns_fts MATCH ? AND t.conversation_id != ? AND {ws_sql} "
             "ORDER BY rank LIMIT 80"
         )
-        rows = self._run_fts_with_fallback(sql, fts_and, fts_or, (exclude_conversation_id or "",))
+        rows = self._run_fts_with_fallback(sql, fts_and, fts_or, (exclude_conversation_id or "", *params))
         ranked: list[tuple[float, dict[str, Any]]] = []
         for row in rows:
             ws_match = 1
@@ -1028,9 +1141,10 @@ class MemoryStore:
                         "step_index": int(row["step_index"]),
                         "role": row["role"],
                         "workspace_path": row["workspace_path"],
-                        "snippet": row["content"][:500],
+                        "snippet": _matched_excerpt(row["content"], row["matched_text"]),
                         "files": json.loads(row["files_json"] or "[]"),
                         "created_at": row["created_at"],
+                        "all_terms_matched": bool(row["all_terms_matched"]),
                         "score": round(score, 3),
                     },
                 )
@@ -1135,7 +1249,8 @@ class MemoryStore:
         mem_cutoff = (now - timedelta(days=days_deleted_memories)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         c1 = self.conn.execute("DELETE FROM hook_state WHERE updated_at < ?", (hook_cutoff,)).rowcount
         c2 = self.conn.execute(
-            "DELETE FROM memories WHERE status IN ('deleted', 'superseded') AND updated_at < ?",
+            "DELETE FROM memories WHERE (status = 'deleted' OR "
+            "(status = 'superseded' AND category != 'decision')) AND updated_at < ?",
             (mem_cutoff,),
         ).rowcount
         self.conn.execute("PRAGMA optimize")
@@ -1167,11 +1282,13 @@ class MemoryStore:
         session_started_at: Optional[str] = None,
         last_prompt_hash: Optional[str] = None,
         add_injected_ids: Optional[list[str]] = None,
+        reset_injected: bool = False,
     ) -> None:
         current = self.get_hook_state(conversation_id)
         started = session_started_at if session_started_at is not None else current["session_started_at"]
         prompt_hash = last_prompt_hash if last_prompt_hash is not None else current["last_prompt_hash"]
-        ids = list(dict.fromkeys(current["injected_ids"] + (add_injected_ids or [])))
+        prior = [] if reset_injected else current["injected_ids"]
+        ids = list(dict.fromkeys(prior + (add_injected_ids or [])))
         self.conn.execute(
             """
             INSERT INTO hook_state(
@@ -1240,6 +1357,8 @@ class MemoryStore:
             "confidence": float(row["confidence"]),
             "status": row["status"],
             "superseded_by": row["superseded_by"],
+            "feedback": row["feedback"],
+            "separate": bool(row["separate"]),
             "access_count": int(row["access_count"]),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -1263,6 +1382,7 @@ class MemoryStore:
             "parent_conversation_id": row["parent_conversation_id"] if "parent_conversation_id" in row.keys() else "",
             "nesting_depth": int(row["nesting_depth"]) if "nesting_depth" in row.keys() else 0,
             "open_tasks": row["open_tasks"] if "open_tasks" in row.keys() else "",
+            "task_mtime_ns": int(row["task_mtime_ns"]),
             "transcript_size": int(row["transcript_size"]) if "transcript_size" in row.keys() else 0,
             "transcript_mtime_ns": int(row["transcript_mtime_ns"]) if "transcript_mtime_ns" in row.keys() else 0,
             "last_modified_at": row["last_modified_at"],

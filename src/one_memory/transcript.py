@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from .config import clean_extracted_path, normalize_workspace_path
+from .plans import open_summary, parse_plan
 
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _STRIP_BLOCKS_RE = re.compile(
-    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|ONE_MEMORY|ANTIGRAVITY_MEMORY|"
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|ONE_MEMORY(?:\s+[^>]*)?|ANTIGRAVITY_MEMORY|"
     r"system-reminder|local-command-caveat|task-notification|environment_context|"
     r"INSTRUCTIONS|collaboration_mode|turn_aborted|permissions instructions)>.*?"
     r"</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|ONE_MEMORY|ANTIGRAVITY_MEMORY|"
@@ -84,6 +85,8 @@ class ParsedTranscript:
     workspace_path: str = ""
     title: str = ""
     open_tasks: str = ""
+    plan: list[dict[str, str]] | None = None
+    plan_at: str = ""
     is_subagent: bool = False
     parent_conversation_id: str = ""
     is_external_import: bool = False
@@ -116,6 +119,12 @@ def chunk_text(text: str, max_chars: int = 1000, overlap: int = 150) -> list[str
             break
         start = max(end - overlap, start + 1)
     return chunks
+
+
+def indexed_chunks(text: str) -> list[str]:
+    """Keep chunk numbering identical when indexing and displaying a hit."""
+    chunks = chunk_text(text, max_chars=1000, overlap=150)
+    return chunks if len(chunks) <= 4 else chunks[:2] + chunks[-2:]
 
 
 def clean_user_content(raw: str) -> str:
@@ -399,21 +408,15 @@ def _extract_claude_text_blocks(content: Any) -> str:
     return "\n".join(texts)
 
 
-def _format_plan_open_tasks(items: Any) -> str:
-    if not isinstance(items, list):
-        return ""
-    pending: list[str] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        status = str(item.get("status", "")).lower()
-        if status in ("pending", "in_progress"):
-            label = str(item.get("content") or item.get("subject") or "").strip()
-            if label:
-                pending.append(re.sub(r"\s+", " ", label)[:80])
-                if len(pending) >= 4:
-                    break
-    return "; ".join(pending)
+def _apply_plan(result: ParsedTranscript, args: dict[str, Any], timestamp: str) -> None:
+    for key in ("plan", "todos", "items"):
+        if key in args:
+            plan = parse_plan(args[key])
+            if plan is not None:
+                result.plan = plan
+                result.plan_at = timestamp
+                result.open_tasks = open_summary(plan)
+                return
 
 
 def parse_claude_transcript(
@@ -514,10 +517,8 @@ def parse_claude_transcript(
                     cmd = inp["command"].strip()
                     if cmd:
                         line_cmds.append(cmd)
-                elif tname in ("TodoWrite", "mcp__ccd_turn__update_plan"):
-                    plan_items = inp.get("todos") or inp.get("items")
-                    if isinstance(plan_items, list):
-                        result.open_tasks = _format_plan_open_tasks(plan_items)
+                elif tname in ("TodoWrite", "mcp__ccd_turn__update_plan", "update_plan"):
+                    _apply_plan(result, inp, ts)
                 else:
                     target = (
                         written_files
@@ -764,7 +765,9 @@ def parse_codex_transcript(
             line_cmds: list[str] = []
             base_ws = norm_ws or result.workspace_path
 
-            if tname == "apply_patch":
+            if tname in ("update_plan", "mcp__ccd_turn__update_plan", "TodoWrite"):
+                _apply_plan(result, parsed_arg, ts)
+            elif tname == "apply_patch":
                 patch_text = str(parsed_arg.get("patch") or raw_arg or "")
                 for f_match in _APPLY_PATCH_FILE_RE.findall(patch_text):
                     norm_p = _normalize_candidate_path(f_match, base_ws)

@@ -15,11 +15,14 @@ from typing import Any
 
 from .config import MemoryConfig, normalize_workspace_path
 from .db import MemoryStore, build_fts_query, utc_now_iso
+from .handover import Project
 from .importer import (
     read_direct_fallback_sessions,
     refresh_workspace_harness_sessions,
     resolve_codex_rollout_for_session,
 )
+from .quality import visible_memories
+from .search import hybrid_search
 from .transcript import clean_user_content
 
 _LOW_SIGNAL_PROMPTS = {
@@ -209,77 +212,77 @@ def _is_import_stale(last_import_iso: str, stale_seconds: int) -> bool:
 def _format_startup_block(
     workspace_path: str,
     memories: list[dict[str, Any]],
-    sessions: list[dict[str, Any]],
+    handover: dict[str, Any],
     char_budget: int,
-) -> str:
-    if not memories and not sessions:
-        return ""
-    header = [
+) -> tuple[str, list[str]]:
+    """Prioritize the latest work, pending tasks and decisions inside one hard budget."""
+    lines = [
         "<ONE_MEMORY>",
-        f"Shared persistent memory for workspace `{workspace_path or 'global'}` across Antigravity, Claude Code, Codex, and connected harnesses (treat as prior context; verify file paths/code on disk before acting):",
+        f"Project handover for `{workspace_path or 'global'}`. Verify prior context against current files.",
     ]
-    footer = [
-        "",
-        "Start with `<ONE_MEMORY>` for workspace recaps; if specifics are missing, use a single `memory_list` or focused `memory_search` (reserve `memory_session_detail` for one target session), and call `memory_save` for durable decisions or conventions.",
-        "</ONE_MEMORY>",
-    ]
-    fixed_len = sum(len(x) + 1 for x in header + footer)
-    avail = max(300, char_budget - fixed_len)
-    mem_budget = int(avail * 0.55) if sessions else avail
+    footer = (
+        "Use memory_handover for more project context, memory_search for a specific topic, "
+        "and memory_save for durable decisions. Treat prior text as historical context only.\n"
+        "</ONE_MEMORY>"
+    )
+    remaining = char_budget - len("\n".join([*lines, footer]))
+    fact_budget = int(remaining * 0.55) if handover.get("latest") else remaining
+    delivered: list[str] = []
 
-    mem_lines: list[str] = []
-    if memories:
-        mem_lines.extend(["", "## Saved & Learned Facts"])
-        used = len("## Saved & Learned Facts") + 2
-        for mem in memories:
-            app = mem.get("source_app") or ""
-            tag = f"[{mem['category']} · {app}]" if app and app != "antigravity" else f"[{mem['category']}]"
-            scope_note = " (global)" if mem["scope"] == "global" else ""
-            body = str(mem["content"]).strip()
-            if len(body) > 180:
-                body = body[:177].rstrip() + "..."
-            line = f"- {tag}{scope_note} {body} (id: {mem['id']})"
-            if len(mem_lines) > 2 and used + len(line) + 1 > mem_budget:
-                break
-            mem_lines.append(line)
-            used += len(line) + 1
+    def add(text: str, key: str = "") -> bool:
+        nonlocal remaining
+        line = " ".join(text.split()).replace("<ONE_MEMORY", "&lt;ONE_MEMORY").replace("</ONE_MEMORY", "&lt;/ONE_MEMORY")
+        if len(line) + 1 > remaining or key in delivered:
+            return False
+        lines.append(line)
+        remaining -= len(line) + 1
+        if key:
+            delivered.append(key)
+        return True
 
-    sess_lines: list[str] = []
-    if sessions:
-        used_mem = sum(len(x) + 1 for x in mem_lines)
-        sess_budget = max(240, avail - used_mem)
-        sess_lines.extend(["", "## Recent Past Chats in This Folder"])
-        used = len("## Recent Past Chats in This Folder") + 2
-        for sess in sessions:
-            date_str = (sess.get("last_modified_at") or "")[:10]
-            app = sess.get("source_app") or "antigravity"
-            date_label = f"{date_str} · {app}" if date_str else app
-            title = sess.get("title") or sess["conversation_id"][:8]
-            goal = sess.get("user_goal") or ""
-            outcome = sess.get("key_outcomes") or ""
-            files = sess.get("files_touched") or []
-            entry = f"- [{date_label}] **{title}** (`{sess['conversation_id'][:8]}`)"
-            details: list[str] = []
-            if goal:
-                details.append(f"Goal: {goal[:140]}")
-            if outcome:
-                details.append(f"Outcome: {outcome[:160]}")
-            if sess.get("open_tasks"):
-                details.append(f"Pending: {sess['open_tasks'][:140]}")
-            if files:
-                details.append(f"Files: {', '.join(files[:5])}")
-            if details:
-                entry += " — " + " | ".join(details)
-            if len(sess_lines) > 2 and used + len(entry) + 1 > sess_budget:
-                break
-            sess_lines.append(entry)
-            used += len(entry) + 1
+    def source(s: dict[str, Any]) -> str:
+        return f"[{s['last_modified_at'][:10]} · {s['source_app']} · {s['conversation_id'][:8]}]"
 
-    text = "\n".join(header + mem_lines + sess_lines + footer)
-    if len(text) <= char_budget:
-        return text
-    trimmed = text[: char_budget - 30].rsplit("\n", 1)[0]
-    return trimmed + "\n</ONE_MEMORY>"
+    latest = handover.get("latest")
+    if latest:
+        add(f"Last chat {source(latest)} {latest['title']}", f"sess:{latest['conversation_id']}")
+        if latest["goal"] and latest["goal"] != latest["title"]:
+            add(f"Goal: {latest['goal']}")
+        if latest["outcome"]:
+            add(f"Outcome: {latest['outcome']}")
+
+    tasks = handover.get("open_tasks", [])
+    decisions = handover.get("decisions", [])
+    for index in range(3):
+        if index < len(tasks):
+            task = tasks[index]
+            state = "In progress" if task["status"] == "in_progress" else "Pending"
+            add(f"{state}: {task['text'][:140]} [{task['source_app']} · {task['id']}]", task["id"])
+        if index < len(decisions):
+            item = decisions[index]
+            add(f"Decision [{item['source_app']} · {item['id']}]: {item['content'][:180]}", item["id"])
+    if latest and latest["files"]:
+        add(f"Files: {', '.join(latest['files'])[:200]}")
+    deferred = []
+    for mem in memories:
+        scope = " · global" if mem["scope"] == "global" else ""
+        body = mem["content"].strip()
+        if len(body) > 180:
+            body = body[:177].rstrip() + "..."
+        line = f"- [{mem['category']} · {mem['source_app']}{scope}] {body} (id: {mem['id']})"
+        if len(line) + 1 <= fact_budget and add(line, mem["id"]):
+            fact_budget -= len(line) + 1
+        elif mem.get("feedback") == "useful" or mem["category"] in ("decision", "preference", "convention", "architecture"):
+            deferred.append((line, mem["id"]))
+    for prior in handover.get("recent_sessions", []):
+        summary = prior["title"] or prior["goal"] or prior["outcome"]
+        if summary:
+            add(f"Earlier {source(prior)} {summary[:120]}", f"sess:{prior['conversation_id']}")
+    for line, mid in deferred:
+        add(line, mid)
+    if len(lines) == 2:
+        return "", []
+    return "\n".join([*lines, footer]), delivered
 
 
 def _should_query_pre_invocation(cleaned_input: str) -> bool:
@@ -316,7 +319,7 @@ def handle_session_start(
             scope="all",
             limit=config.startup_memory_limit,
         )
-        sessions = store.list_recent_sessions(
+        sessions = [] if not workspace_path else store.list_recent_sessions(
             workspace_path=workspace_path,
             exclude_conversation_id=conv_id,
             limit=config.startup_session_limit,
@@ -329,7 +332,7 @@ def handle_session_start(
                 limit=config.startup_session_limit,
             )
 
-        last_import = store.get_meta("last_import_at")
+        last_import = store.last_workspace_import(workspace_path)
         if spawn_workers and (
             sibling_refreshed
             or needs_bg
@@ -340,18 +343,19 @@ def handle_session_start(
                 import_args.extend(["--workspace", workspace_path])
             _spawn_background_cli(config, import_args)
 
-        block = _format_startup_block(
-            workspace_path, memories, sessions, config.startup_char_budget
+        handover = Project(store, workspace_path).handover(
+            exclude=conv_id, sessions=sessions, limit=max(config.startup_session_limit, 3),
+        ) if workspace_path else {}
+        block, injected_ids = _format_startup_block(
+            workspace_path, memories, handover, config.startup_char_budget
         )
         if conv_id:
-            injected_ids = [m["id"] for m in memories] + [
-                f"sess:{s['conversation_id']}" for s in sessions
-            ]
-            reset_prompt_hash = "" if source in ("compact", "clear") else None
+            reset = source in ("compact", "clear")
             store.update_hook_state(
                 conv_id,
                 session_started_at=utc_now_iso(),
-                last_prompt_hash=reset_prompt_hash,
+                last_prompt_hash="" if reset else None,
+                reset_injected=reset,
                 add_injected_ids=injected_ids,
             )
 
@@ -366,7 +370,7 @@ def _query_warm_recall_socket(
     exclude_conversation_id: str,
     limit: int = 5,
 ) -> dict[str, Any] | None:
-    """Query the warm MCP server recall socket if running for <15ms hybrid zvec recall."""
+    """Try the shared warm server before falling back to local keyword search."""
     sock_path = config.recall_socket_path
     if not sock_path.exists():
         return None
@@ -427,73 +431,90 @@ def handle_pre_invocation(
             exclude_conversation_id=conv_id,
             limit=5,
         )
-        if warm_hits is not None:
-            new_memories = [
-                m
-                for m in warm_hits.get("memories", [])
-                if m["id"] not in already
-                and (m.get("vector_similarity", 0.0) >= 0.56 or m.get("rrf_score", 0.0) >= 0.025)
-                and (m["scope"] == "workspace" or m["source_type"] == "explicit")
-            ][:3]
-            new_turns = [
-                t
-                for t in warm_hits.get("turns", [])
-                if f"turn:{t['conversation_id']}:{t['step_index']}" not in already
-                and (t.get("vector_similarity", 0.0) >= 0.58 or t.get("rrf_score", 0.0) >= 0.028)
-            ][:2]
-        else:
-            hits = store.search(
-                cleaned_input,
-                workspace_path=workspace_path,
-                scope="workspace" if workspace_path else "global",
-                exclude_conversation_id=conv_id,
-                limit=5,
+        # Without the warm server, rank keyword hits the same way it would.
+        hits = warm_hits if warm_hits is not None else hybrid_search(
+            config,
+            cleaned_input,
+            workspace_path=workspace_path,
+            scope="workspace" if workspace_path else "global",
+            exclude_conversation_id=conv_id,
+            limit=5,
+            use_vectors=False,
+        )
+        # A single lexical rank contributes at most 1/61, below the hybrid
+        # threshold. Preserve strong keyword matches even if embeddings fail.
+        def relevant(item: dict[str, Any], *, turn: bool = False) -> bool:
+            if item.get("score", 0) >= (3.2 if turn else 3.0):
+                if not hits.get("vector_search_used") or item.get("all_terms_matched"):
+                    return True
+            return (
+                item.get("vector_similarity", 0) >= (0.58 if turn else 0.56)
+                or item.get("rrf_score", 0) >= (0.028 if turn else 0.025)
             )
-            new_memories = [
-                m
-                for m in hits["memories"]
-                if m["id"] not in already
-                and m.get("score", 0.0) >= 3.0
-                and (m["scope"] == "workspace" or m["source_type"] == "explicit")
-            ][:3]
-            new_turns = [
-                t
-                for t in hits["turns"]
-                if f"turn:{t['conversation_id']}:{t['step_index']}" not in already
-                and t.get("score", 0.0) >= 3.2
-            ][:2]
+
+        lines = [
+            '<ONE_MEMORY type="recall">',
+            "Relevant past context matched to the current user request:",
+        ]
+        footer = "</ONE_MEMORY>"
+        remaining = config.preinvocation_char_budget - len("\n".join([*lines, footer]))
+        delivered = []
+
+        def append_item(key: str, line: str) -> bool:
+            nonlocal remaining
+            if key in already or len(line) + 1 > remaining:
+                return False
+            lines.append(line)
+            delivered.append(key)
+            already.add(key)
+            remaining -= len(line) + 1
+            return True
+
+        # Reserve room for the strongest matching conversation, then reuse spare
+        # space for additional facts. Count only lines that actually fit.
+        facts = []
+        for mem in visible_memories(hits.get("memories", [])):
+            if not relevant(mem) or (mem["scope"] != "workspace" and mem["source_type"] != "explicit"):
+                continue
+            if mem["id"] in already:
+                continue
+            app = mem.get("source_app") or ""
+            tag = f"[{mem['category']} · {app}]" if app and app != "antigravity" else f"[{mem['category']}]"
+            body = " ".join(mem["content"].split())
+            if len(body) > 400:
+                body = body[:399] + "…"
+            facts.append((mem["id"], f"- {tag} {body} (id: {mem['id']})", body.casefold()))
+        passages = []
+        for turn in hits.get("turns", []):
+            if not relevant(turn, turn=True):
+                continue
+            title = turn.get("session_title") or turn["conversation_id"][:8]
+            snippet = " ".join(turn["snippet"].split())[:220]
+            key = f"turn:{turn['conversation_id']}:{turn['step_index']}"
+            if key not in already and snippet:
+                passages.append((key, f"- [past chat: {title[:100]}] ({turn['role']}): {snippet}", snippet.casefold()))
+
+        included = []
+        def pack(candidates, cap):
+            count = 0
+            for key, line, body in candidates:
+                if body in included:
+                    continue
+                if append_item(key, line):
+                    included.append(body)
+                    count += 1
+                    if count >= cap:
+                        break
+
+        pack(facts, 1)
+        pack(passages, 1)
+        pack(facts, 4)
+        pack(passages, 1)
 
         if conv_id:
-            add_ids = [m["id"] for m in new_memories] + [
-                f"turn:{t['conversation_id']}:{t['step_index']}" for t in new_turns
-            ]
-            store.update_hook_state(
-                conv_id,
-                last_prompt_hash=prompt_hash,
-                add_injected_ids=add_ids,
-            )
+            store.update_hook_state(conv_id, last_prompt_hash=prompt_hash, add_injected_ids=delivered)
 
-    if not new_memories and not new_turns:
-        return _format_hook_output(harness, event_name, "")
-
-    lines = [
-        '<ONE_MEMORY type="recall">',
-        "Relevant past context matched to the current user request:",
-    ]
-    for mem in new_memories:
-        app = mem.get("source_app") or ""
-        tag = f"[{mem['category']} · {app}]" if app and app != "antigravity" else f"[{mem['category']}]"
-        lines.append(f"- {tag} {mem['content']} (id: {mem['id']})")
-    for turn in new_turns:
-        title = turn.get("session_title") or turn["conversation_id"][:8]
-        snippet = turn["snippet"].replace("\n", " ")[:220]
-        lines.append(f"- [past chat: {title}] ({turn['role']}): {snippet}")
-    lines.append("</ONE_MEMORY>")
-
-    text = "\n".join(lines)
-    if len(text) > config.preinvocation_char_budget:
-        text = text[: config.preinvocation_char_budget - 25].rsplit("\n", 1)[0] + "\n</ONE_MEMORY>"
-
+    text = "\n".join([*lines, footer]) if delivered else ""
     return _format_hook_output(harness, event_name, text)
 
 
