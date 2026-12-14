@@ -89,19 +89,18 @@ def search(cfg, ws, query, vstore=None):
                          vector_store=vstore)["memories"]
 
 
-def score(cfg, ws, targets, vstore=None):
-    ranks = [[m["id"] for m in search(cfg, ws, q, vstore)].index(mid) + 1 for q, mid in targets.items()]
-    return {"target_top1_of_6": ranks.count(1), "mrr": round(sum(1 / r for r in ranks) / len(ranks), 3)}
+def ranks(cfg, ws, targets, vstore=None):
+    return [[m["id"] for m in search(cfg, ws, q, vstore)].index(mid) + 1 for q, mid in targets.items()]
 
 
 def decision_vs_auto(note_date=""):
     """Three equally matching values per subject. The target is the oldest: an explicit decision.
     Saving it first matches real history. Saving it last checks the other tie-break direction.
     note_date dates both automatic notes, for example today, so recency competes with the decision."""
-    def build(db, ws, decision_first):
+    def build(db, ws, decision_first, subjects):
         codes = ["J7K9", "Z13", "A28"] if decision_first else ["Z13", "A28", "J7K9"]
         targets = {}
-        for q in SUBJECTS:
+        for q in subjects:
             for code in codes:
                 explicit = code == "J7K9"
                 item = db.save_memory(f"{q} = {code}", workspace_path=ws,
@@ -114,15 +113,16 @@ def decision_vs_auto(note_date=""):
     return build
 
 
-def exact_fact_vs(decision_text):
-    """Counter-case. The target is an automatic fact containing every query word. An explicit
-    decision with the same date is about something else, so it should rank lower."""
-    def build(db, ws, decision_first):
-        rows = [("decision", decision_text), ("fact", "{q} = Z13")]
+def exact_fact_vs(*decision_texts):
+    """Counter-case. The target is an automatic fact containing every query word. Explicit
+    decisions with the same date are about something else, so they should rank lower."""
+    def build(db, ws, decision_first, subjects):
+        rows = [("decision", text) for text in decision_texts] + [("fact", "{q} = Z13")]
         targets = {}
-        for q in SUBJECTS:
+        for q in subjects:
+            words = q.split()
             for category, text in (rows if decision_first else rows[::-1]):
-                item = db.save_memory(text.format(q=q, first=q.split()[0]), workspace_path=ws, category=category,
+                item = db.save_memory(text.format(q=q, first=words[0], w=words), workspace_path=ws, category=category,
                                       updated_at=DATES["Z13"],
                                       source_type="explicit" if category == "decision" else "auto_stop")
                 if category == "fact":
@@ -138,12 +138,31 @@ CASES = {
     # The decision shares only the first query word.
     "exact_fact_vs_one_word_decision": exact_fact_vs(
         "We decided {first} ownership moves to the platform team next quarter"),
-    # The decision contains every query word but is about documentation. Hybrid ranking keeps
-    # its decision bonus because it matched every word, so it can outrank the exact fact.
+    # The decision contains every query word but is about documentation. Only BM25 length
+    # normalization and similarity show the short fact is the direct answer.
     "exact_fact_vs_long_decision": exact_fact_vs(
         "We decided the team documents every {q} change in the wiki together with onboarding notes, "
         "review owners and the quarterly planning template"),
+    # Three decisions each share two query words. Run per subject in its own small database,
+    # where every query word is in most memories and BM25 gives the words almost no weight.
+    "exact_fact_vs_partial_decisions_small_project": exact_fact_vs(
+        "{w[0]} {w[1]} owner = J7K9", "{w[0]} {w[2]} owner = J7K9", "{w[1]} {w[2]} owner = J7K9"),
 }
+ALONE = {"exact_fact_vs_partial_decisions_small_project"}
+
+
+def run_case(build, first, vectors, alone):
+    """Rank of each subject's target. None when the vector stack is unavailable."""
+    found = []
+    for subjects in ([[q] for q in SUBJECTS] if alone else [SUBJECTS]):
+        with isolated(vectors) as (root, env, cfg):
+            with MemoryStore(cfg.db_path) as db:
+                targets = build(db, str(root), first, subjects)
+                vstore = index_vectors(cfg, db) if vectors else None
+            if vectors and vstore is None:
+                return None
+            found += ranks(cfg, str(root), targets, vstore)
+    return {"target_top1_of_6": found.count(1), "mrr": round(sum(1 / r for r in found) / len(found), 3)}
 
 
 report = {"version": __version__}
@@ -152,19 +171,18 @@ for mode, vectors in (("keyword_only", False), ("with_vectors", True)):
     for name, build in CASES.items():
         report[mode][name] = {}
         for first in (True, False):
-            with isolated(vectors) as (root, env, cfg):
-                with MemoryStore(cfg.db_path) as db:
-                    targets = build(db, str(root), first)
-                    vstore = index_vectors(cfg, db) if vectors else None
-                if vectors and vstore is None:
-                    report[mode] = {"skipped": "vector store unavailable"}
-                    break
-                key = "decision_saved_" + ("first" if first else "last")
-                report[mode][name][key] = score(cfg, str(root), targets, vstore)
-                if args.claude and not vectors and name == "decision_vs_auto" and first:
-                    report["claude"] = probe(root, env)
+            result = run_case(build, first, vectors, name in ALONE)
+            if result is None:
+                report[mode] = {"skipped": "vector store unavailable"}
+                break
+            report[mode][name]["decision_saved_" + ("first" if first else "last")] = result
         if "skipped" in report[mode]:
             break
+if args.claude:
+    with isolated() as (root, env, cfg):
+        with MemoryStore(cfg.db_path) as db:
+            CASES["decision_vs_auto"](db, str(root), True, SUBJECTS)
+        report["claude"] = probe(root, env)
 with isolated() as (root, env, cfg):
     with MemoryStore(cfg.db_path) as db:
         for text in ["Use pytest for testing", "Use pytest for testing.", "Use pytest for testing!"]:

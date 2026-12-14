@@ -49,6 +49,11 @@ def _sql_quote(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
+def _cosine(a: list[float], b: list[float]) -> float:
+    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    return sum(x * y for x, y in zip(a, b)) / norm if norm else 0.0
+
+
 def _truncate_and_normalize(vec: Any, target_dim: int = 0) -> list[float]:
     raw = [float(x) for x in vec]
     if target_dim > 0 and target_dim < len(raw):
@@ -449,8 +454,14 @@ class ZvecVectorStore:
         doc_kind: str = "",
         category: str = "",
         topk: int = 12,
+        score_ids: Optional[list[str]] = None,
     ) -> list[dict[str, Any]]:
-        """Query zvec using cosine similarity and exact + subfolder + repo metadata filters."""
+        """Query zvec using cosine similarity and exact + subfolder + repo metadata filters.
+
+        score_ids names documents, such as keyword hits, whose similarity is wanted even
+        outside the top results. They are returned after the ranked hits, marked
+        scored_only, without applying the filters.
+        """
         if not query.strip() or not self.available() or not self.index_dir.exists():
             return []
         manifest = self._read_manifest()
@@ -501,6 +512,9 @@ class ZvecVectorStore:
                     topk=topk,
                     filter=filter_expr,
                 )
+                ranked_ids = {str(hit.id) for hit in hits}
+                wanted = [key for key in dict.fromkeys(score_ids or []) if key not in ranked_ids]
+                extra = col.fetch(wanted, include_vector=True) if wanted else {}
             finally:
                 col.close()
 
@@ -518,6 +532,23 @@ class ZvecVectorStore:
                     "workspace_path": fields.get("workspace_path", ""),
                     "category": fields.get("category", ""),
                     "source_id": fields.get("source_id", ""),
+                }
+            )
+        for key, doc in extra.items():
+            vec = doc.vector("embedding")
+            if not vec or len(vec) != dim:
+                continue
+            fields = dict(getattr(doc, "fields", {}) or {})
+            results.append(
+                {
+                    "id": str(key),
+                    "similarity": round(max(0.0, _cosine(qvec, vec)), 4),
+                    "doc_kind": fields.get("doc_kind", ""),
+                    "scope": fields.get("scope", ""),
+                    "workspace_path": fields.get("workspace_path", ""),
+                    "category": fields.get("category", ""),
+                    "source_id": fields.get("source_id", ""),
+                    "scored_only": True,
                 }
             )
         return results

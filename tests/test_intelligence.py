@@ -12,6 +12,7 @@ from one_memory.db import MemoryStore
 from one_memory.doctor import background_audit, diagnostics
 from one_memory.hooks import _query_warm_recall_socket, handle_pre_invocation
 from one_memory.mcp_server import MemoryMCPServer, RecallSocketServer
+from one_memory.quality import TIE_BAND
 from one_memory.search import hybrid_search
 
 
@@ -97,15 +98,96 @@ def test_priors_break_ties_but_not_better_matches(cfg, tmp_path, call, decision_
     assert first("billing queue region") == exact
     explanation = call("explain", query="billing queue region", memory_id=decision)
     factors = explanation["factors"]
-    assert factors["importance"] > 0 and factors["partial_match"] < 0
+    exact_factors = call("explain", query="billing queue region", memory_id=exact)["factors"]
+    # The decision keeps its bonuses, but its lexical deficit is larger than the whole tie band.
+    assert factors["importance"] > 0
+    assert exact_factors["lexical"] - factors["lexical"] > TIE_BAND
     assert explanation["score"] == pytest.approx(sum(factors.values()), abs=1e-5)
-    # With semantic hits, a one-word match keeps its vector evidence but not its standing factors.
+    # Equal similarity leaves the lexical difference in charge.
     fake = Mock()
     fake.search.return_value = [{"doc_kind": "memory", "id": mid, "similarity": .5} for mid in (decision, exact)]
     ranked = hybrid_search(cfg, "billing queue region", workspace_path=ws, scope="workspace",
                            vector_store=fake)["memories"]
     assert ranked[0]["id"] == exact
-    assert next(m for m in ranked if m["id"] == decision)["ranking"]["partial_match"] < 0
+    assert next(m for m in ranked if m["id"] == decision)["ranking"]["semantic"] > 0
+
+
+class FakeVectors:
+    """Ranks documents by fixed similarity, keeps the top results and scores requested IDs."""
+
+    def __init__(self, similarities, kinds=None):
+        self.similarities, self.kinds = similarities, kinds or {}
+
+    def available(self):
+        return True
+
+    def search(self, query, *, topk=12, score_ids=None, **_):
+        ranked = sorted(self.similarities.items(), key=lambda pair: -pair[1])[:topk]
+        hits = [{"doc_kind": self.kinds.get(key, "memory"), "id": key, "source_id": key, "similarity": sim}
+                for key, sim in ranked]
+        top = {key for key, _ in ranked}
+        return hits + [{"doc_kind": "memory", "id": key, "similarity": self.similarities[key], "scored_only": True}
+                       for key in score_ids or [] if key not in top and key in self.similarities]
+
+
+def vectors(similarities):
+    return FakeVectors(similarities)
+
+
+@pytest.mark.parametrize("decision_first", [True, False])
+def test_bonuses_never_outrank_a_clearly_better_match(cfg, tmp_path, decision_first):
+    ws, old = str(tmp_path), "2025-01-03T00:00:00Z"
+    query = "atlas release channel"
+    decisions = ["We decided the team documents every atlas release channel change in the wiki together "
+                 "with onboarding notes, review owners and the quarterly planning template"]
+    # In a small project every query word is common, so BM25 gives them almost no weight.
+    decisions += [f"{pair} owner = J7K9" for pair in ("atlas release", "atlas channel", "release channel")]
+    with MemoryStore(cfg.db_path) as db:
+        save = lambda text, **kw: db.save_memory(text, workspace_path=ws, updated_at=old, **kw)["id"]
+        if decision_first:
+            ids = [save(text, category="decision") for text in decisions]
+        exact = save(f"{query} = Z13", source_type="auto_stop")
+        if not decision_first:
+            ids = [save(text, category="decision") for text in decisions]
+    keyword = hybrid_search(cfg, query, workspace_path=ws, scope="workspace", use_vectors=False)["memories"]
+    assert keyword[0]["id"] == exact
+    sims = {exact: .884, ids[0]: .701, **{mid: .77 for mid in ids[1:]}}
+    hybrid = hybrid_search(cfg, query, workspace_path=ws, scope="workspace", vector_store=vectors(sims))
+    assert hybrid["memories"][0]["id"] == exact
+    for item in hybrid["memories"]:
+        bonus = sum(v for k, v in item["ranking"].items() if k not in ("lexical", "semantic") and v > 0)
+        assert bonus <= TIE_BAND + 1e-9
+
+
+@pytest.mark.parametrize("decision_first", [True, False])
+def test_bonuses_decide_near_ties_and_recency_comes_last(cfg, tmp_path, decision_first):
+    ws, query = str(tmp_path), "proxy cache port"
+    today = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with MemoryStore(cfg.db_path) as db:
+        note = lambda code: db.save_memory(f"{query} = {code}", workspace_path=ws, source_type="auto_stop",
+                                           updated_at=today)["id"]
+        notes = [note("Z13")] if decision_first else []
+        decision = db.save_memory(f"{query} = J7K9", workspace_path=ws, category="decision",
+                                  updated_at="2025-01-01T00:00:00Z")["id"]
+        notes += [note("A28")] + ([] if decision_first else [note("Z13")])
+    keyword = hybrid_search(cfg, query, workspace_path=ws, scope="workspace", use_vectors=False)["memories"]
+    assert keyword[0]["id"] == decision
+    # Newer notes that embed slightly closer to the query are still a tie on relevance.
+    sims = {decision: .876, notes[0]: .893, notes[1]: .884}
+    hybrid = hybrid_search(cfg, query, workspace_path=ws, scope="workspace", vector_store=vectors(sims))
+    assert hybrid["memories"][0]["id"] == decision
+    assert hybrid["memories"][1]["ranking"]["freshness"] > 0 == hybrid["memories"][0]["ranking"]["freshness"]
+
+
+def test_semantic_only_match_wins_only_with_a_large_similarity_lead(cfg, tmp_path):
+    ws, query = str(tmp_path), "freeze during long chats"
+    with MemoryStore(cfg.db_path) as db:
+        wording = db.save_memory("Long chats freeze the export during review", workspace_path=ws)["id"]
+        meaning = db.save_memory("The UI hangs once a conversation passes 500 messages", workspace_path=ws)["id"]
+    run = lambda sims: hybrid_search(cfg, query, workspace_path=ws, scope="workspace",
+                                     vector_store=vectors(sims))["memories"][0]["id"]
+    assert run({meaning: .92, wording: .45}) == meaning
+    assert run({meaning: .80, wording: .70}) == wording
 
 
 def test_reversible_groups_and_safe_literals(cfg, tmp_path, call):
@@ -193,3 +275,37 @@ def test_runner_aliases_keep_negations_and_different_commands(cfg, tmp_path, cal
             db.save_memory(text, workspace_path=str(tmp_path))
     assert call("consolidate")["groups"][0]["count"] == 2
     assert len(call("list")["memories"]) == 4
+
+
+def test_keyword_hit_outside_top_vectors_uses_its_own_similarity(cfg, tmp_path):
+    ws, query = str(tmp_path), "atlas release channel"
+    with MemoryStore(cfg.db_path) as db:
+        wording = db.save_memory("Atlas release channel notes live in the old wiki", workspace_path=ws)["id"]
+        meaning = db.save_memory("Builds reach testers through the beta ring first", workspace_path=ws)["id"]
+    # Conversation chunks fill the top results, so the keyword hit is scored on request.
+    turns = {f"turn:elsewhere:{i}:0": .95 for i in range(15)}
+    fake = FakeVectors({**turns, meaning: .93, wording: .40}, kinds={key: "turn" for key in turns})
+    ranked = hybrid_search(cfg, query, workspace_path=ws, scope="workspace", vector_store=fake)["memories"]
+    assert ranked[0]["id"] == meaning
+    hit = next(m for m in ranked if m["id"] == wording)
+    assert hit["scored_similarity"] == .40
+    # The prompt hook's relevance gate reads vector_similarity, so it stays unset.
+    assert "vector_similarity" not in hit
+    assert hit["ranking"]["semantic"] == pytest.approx(.7 * .40)
+
+
+def test_vector_store_scores_requested_ids_outside_top_results(cfg, tmp_path):
+    from one_memory.vector_store import ZvecVectorStore
+
+    embedder = Mock()
+    vecs = {"a": [1.0, 0.0, 0.0, 0.0], "b": [0.0, 1.0, 0.0, 0.0], "c": [0.6, 0.8, 0.0, 0.0]}
+    embedder.embed_documents.side_effect = lambda texts: [vecs[t] for t in texts]
+    embedder.embed_query.return_value = [1.0, 0.0, 0.0, 0.0]
+    store = ZvecVectorStore(replace(cfg, enable_vectors=True), embedder=embedder)
+    store.upsert_items([{"id": f"mem_{k}", "text": k, "doc_kind": "memory", "scope": "workspace",
+                         "workspace_path": str(tmp_path), "repo_root": "", "category": "fact",
+                         "source_id": f"mem_{k}"} for k in vecs])
+    hits = store.search("q", workspace_path=str(tmp_path), topk=1, score_ids=["mem_a", "mem_c", "mem_b", "mem_x"])
+    assert (hits[0]["id"], hits[0]["similarity"], hits[0].get("scored_only")) == ("mem_a", 1.0, None)
+    assert {(h["id"], h["similarity"], h["scored_only"]) for h in hits[1:]} == {
+        ("mem_c", 0.6, True), ("mem_b", 0.0, True)}

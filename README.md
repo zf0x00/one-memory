@@ -25,7 +25,7 @@ Out of the box, opening a new chat — or switching between **Antigravity**, **C
 
 ## Intelligent memory management in v0.6.0
 
-Search now uses source, category, matching filenames, project, freshness and explicit feedback alongside keyword and semantic retrieval. A view or search does not count as a vote. Prompt hooks prioritize one fact and one relevant passage before filling remaining space within the character budget. Temporary phrases such as `for this chat only` are excluded from automatic facts. Historical conversations remain searchable.
+Memories are ranked by how well they match: the share of query words found, BM25 relative to the best keyword hit, and semantic similarity. Matching filenames count as match evidence. Explicit feedback, source, category, project and freshness then act as tie-breakers, together worth at most 0.05 on a 0–1 relevance scale, so they order memories that match about equally well and never outrank a clearly better match. A view or search does not count as a vote. Prompt hooks prioritize one fact and one relevant passage before filling remaining space within the character budget. Temporary phrases such as `for this chat only` are excluded from automatic facts. Historical conversations remain searchable.
 
 | MCP tool | How to use it |
 |---|---|
@@ -541,7 +541,7 @@ Run the **full local benchmark** (adds FTS5 backfill throughput, disk footprint,
 Exposed MCP tools ([`src/one_memory/mcp_server.py`](src/one_memory/mcp_server.py)):
 - `memory_list`: List active memories and recent session summaries across connected harnesses (recommended first call for recaps; `limit` default `8`, max `20`).
 - `memory_handover` / `memory_task` / `memory_decisions` provide project context, task updates and decision history.
-- `memory_search`: Hybrid BM25 + `zvec` RRF search across memories, sessions, and turns (`limit` default `6`, max `15`).
+- `memory_search`: Hybrid BM25 + `zvec` search across memories (ranked by match quality, then tie-breakers), sessions and turns (fused by reciprocal rank) (`limit` default `6`, max `15`).
 - `memory_session_detail`: Paginated (`limit` default `10`, max `25`, plus `offset`) turn-by-turn inspection for a single `conversation_id`.
 - `memory_save` / `memory_forget`: Save or supersede (`replaces_id`) structured workspace or global facts (`fact`, `decision`, `preference`, `bugfix`, `architecture`, `convention`, `todo`), or delete stale memories.
 - `memory_reindex` / `memory_prune`: Rebuild/refresh local Antigravity, Claude Code, and Codex transcripts into SQLite + `zvec`, or prune old `hook_state` and soft-deleted entries.

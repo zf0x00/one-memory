@@ -400,7 +400,8 @@ class MemoryMCPServer:
         for rank, hit in enumerate(hits["memories"], 1):
             if hit["id"] == mid:
                 data.update(rank=rank, factors=hit["ranking"], score=hit["rank_score"],
-                            keyword_score=hit.get("score"), similarity=hit.get("vector_similarity"))
+                            keyword_score=hit.get("score"), coverage=hit.get("coverage"),
+                            similarity=hit.get("vector_similarity"))
                 break
         return data
 

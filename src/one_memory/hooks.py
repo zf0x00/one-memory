@@ -22,6 +22,7 @@ from .importer import (
     resolve_codex_rollout_for_session,
 )
 from .quality import visible_memories
+from .search import hybrid_search
 from .transcript import clean_user_content
 
 _LOW_SIGNAL_PROMPTS = {
@@ -430,12 +431,15 @@ def handle_pre_invocation(
             exclude_conversation_id=conv_id,
             limit=5,
         )
-        hits = warm_hits if warm_hits is not None else store.search(
+        # Without the warm server, rank keyword hits the same way it would.
+        hits = warm_hits if warm_hits is not None else hybrid_search(
+            config,
             cleaned_input,
             workspace_path=workspace_path,
             scope="workspace" if workspace_path else "global",
             exclude_conversation_id=conv_id,
             limit=5,
+            use_vectors=False,
         )
         # A single lexical rank contributes at most 1/61, below the hybrid
         # threshold. Preserve strong keyword matches even if embeddings fail.

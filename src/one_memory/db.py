@@ -955,6 +955,31 @@ class MemoryStore:
                 pass
         return hits
 
+    def _add_term_coverage(self, items: list[dict[str, Any]], fts_and: str) -> None:
+        """Record the share of query words each memory contains, using the FTS tokenizer.
+
+        BM25 gives every word almost no weight when it appears in more than half of all
+        memories, so coverage is what still separates a full match from a partial one.
+        """
+        terms = fts_and.split(" AND ") if fts_and else []
+        if not items or not terms:
+            return
+        ids = [item["id"] for item in items]
+        marks = ",".join("?" * len(ids))
+        found = {mid: 0 for mid in ids}
+        for term in terms:
+            try:
+                rows = self.conn.execute(
+                    f"SELECT memory_id FROM memories_fts WHERE memories_fts MATCH ? AND memory_id IN ({marks})",
+                    (term, *ids),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                continue
+            for row in rows:
+                found[row[0]] += 1
+        for item in items:
+            item["coverage"] = round(min(1.0, found[item["id"]] / len(terms)), 4)
+
     def _search_memories_fts(
         self,
         fts_and: str,
@@ -1003,19 +1028,20 @@ class MemoryStore:
                 ws_boost = float(match_str) * 2.0
             elif norm_ws:
                 ws_boost = 0.5
-            score = (
-                (-float(row["rank"]))
-                + ws_boost
-                + float(item["confidence"])
-                + recency_boost(item["updated_at"])
-                + 50 * sum(priority(item).values())
-            )
+            # Retrieval measures the match only. Standing preferences such as category,
+            # source and recency are applied once, by hybrid_search, as tie-breakers.
+            bm25 = max(0.0, -float(row["rank"]))
+            score = bm25 + ws_boost + float(item["confidence"])
             item["all_terms_matched"] = bool(row["all_terms_matched"])
+            # Unrounded: FTS5 floors the weight of a word found in most memories at 1e-6,
+            # and the ratio between memories still carries its length normalization.
+            item["bm25"] = bm25
             item["score"] = round(score, 3)
             ranked.append((score, item))
 
         ranked.sort(key=lambda pair: pair[0], reverse=True)
         top = visible_memories(pair[1] for pair in ranked)[:limit]
+        self._add_term_coverage(top, fts_and)
         if top:
             now = utc_now_iso()
             self.conn.executemany(
