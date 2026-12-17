@@ -9,6 +9,14 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 
+**Install on macOS with Homebrew:**
+
+```bash
+brew install zf0x00/tap/one-memory && one-memory install
+```
+
+Then restart your harnesses. Other install options are in [Quick Start](#quick-start-1-command-setup).
+
 ---
 
 ## Why This Exists
