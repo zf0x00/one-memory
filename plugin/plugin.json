@@ -2,7 +2,7 @@
   "name": "one-memory",
   "displayName": "OneMemory",
   "description": "One shared persistent workspace memory across Google Antigravity, Claude Code, OpenAI Codex, Cursor, OpenCode, Gemini CLI, and MCP clients (SQLite FTS5 + alibaba/zvec + local MTEB embeddings).",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "suggestedPrompts": [
     "What did we work on in previous chats in this folder?",
     "Search our past conversations and decisions for this project",

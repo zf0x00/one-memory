@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -361,9 +362,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     if args.command in ("install", "uninstall"):
+        # Keep symlinks in an explicit root: Homebrew passes its stable
+        # opt/ path, which must not resolve to the versioned Cellar keg that
+        # `brew upgrade` deletes.
+        explicit_root = args.repo_root or os.environ.get("ONE_MEMORY_REPO_ROOT", "")
         repo_root = (
-            Path(args.repo_root).expanduser().resolve()
-            if args.repo_root
+            Path(explicit_root).expanduser().absolute()
+            if explicit_root
             else Path(__file__).resolve().parents[2]
         )
         harnesses = resolve_harness_selection(args.harness, config)

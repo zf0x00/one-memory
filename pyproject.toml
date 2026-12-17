@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "one-memory"
-version = "0.7.0"
+version = "0.7.1"
 description = "OneMemory: persistent, workspace-scoped cross-harness memory for Antigravity, Claude Code, Codex, and MCP clients."
 readme = "README.md"
 requires-python = ">=3.10"

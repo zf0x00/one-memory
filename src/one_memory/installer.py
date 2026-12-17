@@ -367,7 +367,9 @@ def apply_harness_install(
             hook_script,
             mcp_script,
         ):
-            if script.exists():
+            # Skip scripts that are already executable: a Homebrew keg may
+            # be read-only, and chmod there fails even when nothing changes.
+            if script.exists() and (script.stat().st_mode & 0o111) != 0o111:
                 os.chmod(script, (script.stat().st_mode & 0o777) | 0o111)
 
     report: dict[str, Any] = {

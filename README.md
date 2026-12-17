@@ -23,6 +23,10 @@ Out of the box, opening a new chat — or switching between **Antigravity**, **C
 
 ---
 
+## Homebrew install in v0.7.1
+
+OneMemory now installs with one command: `brew install zf0x00/tap/one-memory && one-memory install`. See [Quick Start](#quick-start-1-command-setup).
+
 ## Ranking, faster vector search and a calibrated prompt hook in v0.7.0
 
 - **Ranking by match quality.** Memories are ranked by how well they match: the share of query words found, BM25 relative to the best keyword hit, and semantic similarity. Matching filenames count as match evidence. Explicit feedback, source, category, project and freshness then act as tie-breakers, together worth at most 0.05 on a 0–1 relevance scale. They order memories that match about equally well and never outrank a clearly better match.
@@ -125,6 +129,18 @@ Run these commands from the OneMemory checkout.
 
 ## Quick Start (1-Command Setup)
 
+### Homebrew (macOS)
+
+```bash
+brew install zf0x00/tap/one-memory && one-memory install
+```
+
+Homebrew installs the CLI with vector search included. `one-memory install` connects it to the Antigravity, Claude Code and Codex installs it finds. Then restart those harnesses. `brew upgrade one-memory` keeps the hooks working, because they point at Homebrew's stable `opt/` path. Before `brew uninstall one-memory`, run `one-memory uninstall --harness all`.
+
+With a Homebrew install, run the commands in this README as `one-memory …` instead of `.venv/bin/one-memory …`.
+
+### From source
+
 ```bash
 git clone https://github.com/zf0x00/one-memory.git
 cd one-memory
@@ -142,7 +158,7 @@ What `./scripts/install.sh` does:
 Import existing chat history across Antigravity (`~/.gemini/antigravity*`), Claude Code (`~/.claude/projects`), and OpenAI Codex (`~/.codex/sessions`):
 
 ```bash
-.venv/bin/one-memory import
+.venv/bin/one-memory import   # Homebrew: one-memory import
 ```
 
 Then **restart your harnesses once** so each tool loads the updated hooks and warm MCP server.
@@ -157,7 +173,7 @@ To cleanly reverse all changes made by the installer at any time:
 
 ## Connecting to Claude Code, Codex, and Other Harnesses
 
-Replace `/ABS/PATH/TO/one-memory` below with the absolute path where you cloned this repository.
+Replace `/ABS/PATH/TO/one-memory` below with the absolute path where you cloned this repository. For a Homebrew install, use `$(brew --prefix)/opt/one-memory/libexec` instead: `/opt/homebrew/opt/one-memory/libexec` on Apple Silicon, `/usr/local/opt/one-memory/libexec` on Intel. Write the full path, because config files don't expand `$(brew --prefix)`.
 
 ### 1. Claude Code (`claude` CLI & Desktop)
 
