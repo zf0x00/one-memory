@@ -8,6 +8,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![Homebrew: zf0x00/tap](https://img.shields.io/badge/homebrew-zf0x00%2Ftap-blue?logo=homebrew&logoColor=white)](https://github.com/zf0x00/homebrew-tap)
 
 **Install on macOS with Homebrew:**
 
